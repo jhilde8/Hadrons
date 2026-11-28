@@ -238,17 +238,40 @@ void computeFixed(ContractionPlan &plan, const unsigned int nt)
     plan.terms.clear();
 }
 
+using BlockKey = std::tuple<bool, std::size_t, std::size_t, std::size_t,
+                            bool, std::size_t, std::size_t, std::size_t>;
+
+struct SweptBlock
+{
+    const SweptEdges *edges;
+    bool             rows, cols;
+    std::size_t      tr, tc;
+};
+
+struct TraceItem
+{
+    ComplexD         *acc;
+    const Matrix     *a;
+    const SweptEdges *edges;
+    std::size_t      block;
+};
+
 void sweep(const SliceReader &reader, std::vector<ContractionPlan> &plans,
            const unsigned int nt)
 {
-    const std::string &name = reader.par.name;
-    Matrix             e;
-    TraceBuffers       tbuf;
-    double             tRead = 0., tTrace = 0.;
+    using Vector = Eigen::Matrix<ComplexD, Eigen::Dynamic, 1>;
+
+    const std::string     &name = reader.par.name;
+    Matrix                e;
+    std::vector<MatrixTr> blockData;
+    double                tRead = 0., tTrace = 0.;
 
     for (unsigned int top = 0; top < nt; ++top)
     {
-        auto start = std::chrono::steady_clock::now();
+        auto                             start = std::chrono::steady_clock::now();
+        std::map<BlockKey, std::size_t>  index;
+        std::vector<SweptBlock>          blocks;
+        std::vector<TraceItem>           items;
 
         reader.read(e, top);
         tRead += seconds(start);
@@ -265,18 +288,62 @@ void sweep(const SliceReader &reader, std::vector<ContractionPlan> &plans,
 
             const std::size_t i      = it - list.begin();
             const SweptEdges  &edges = plan.swept[i];
+            const bool        rows   = (edges.inner.gather == Gather::right);
+            const bool        cols   = (edges.closing.gather == Gather::left);
 
             for (unsigned int tau = plan.par.min_t; tau <= plan.par.max_t; ++tau)
             {
                 const unsigned int dt = (top + nt - tau) % nt;
 
-                if (plan.inTranslations[dt])
+                if (!plan.inTranslations[dt])
                 {
-                    accTrace(plan.corr[i][dt][tau], plan.fixed[dt], plan.rowTime[dt],
-                             plan.colTime[dt], e, top, edges.inner, edges.closing, tbuf);
+                    continue;
                 }
+
+                const std::size_t tr  = rows ? (plan.colTime[dt] + edges.inner.timeOffset) % nt : 0;
+                const std::size_t tc  = cols ? (plan.rowTime[dt] + edges.closing.timeOffset) % nt : 0;
+                const BlockKey    key{rows, rows ? edges.inner.nLow : 0,
+                                      rows ? edges.inner.nHit : 0, tr,
+                                      cols, cols ? edges.closing.nLow : 0,
+                                      cols ? edges.closing.nHit : 0, tc};
+                const auto        ins = index.emplace(key, blocks.size());
+
+                if (ins.second)
+                {
+                    blocks.push_back({&edges, rows, cols, tr, tc});
+                }
+                items.push_back({&plan.corr[i][dt][tau], &plan.fixed[dt], &edges,
+                                 ins.first->second});
             }
         }
+        blockData.resize(blocks.size());
+        thread_for(k, blocks.size(),
+        {
+            const SweptBlock &b = blocks[k];
+            Matrix           g;
+
+            gatherSerial(g, e, b.edges->inner, b.rows, b.tr, b.edges->closing, b.cols, b.tc);
+            blockData[k] = g;
+        });
+        thread_for(k, items.size(),
+        {
+            const TraceItem  &item = items[k];
+            const SweptEdges &ed   = *item.edges;
+            const Matrix     *a    = item.a;
+            const MatrixTr   &b    = blockData[item.block];
+            Matrix           ga;
+
+            if ((ed.closing.gather == Gather::right) or (ed.inner.gather == Gather::left))
+            {
+                gatherSerial(ga, *a, ed.closing, ed.closing.gather == Gather::right,
+                             (top + ed.closing.timeOffset) % nt, ed.inner,
+                             ed.inner.gather == Gather::left,
+                             (top + ed.inner.timeOffset) % nt);
+                a = &ga;
+            }
+            *item.acc += Eigen::Map<const Vector>(a->data(), a->size())
+                             .cwiseProduct(Eigen::Map<const Vector>(b.data(), b.size())).sum();
+        });
         tTrace += seconds(start);
     }
     std::cout << "  '" << name << "': read " << tRead << " s, traces " << tTrace << " s"

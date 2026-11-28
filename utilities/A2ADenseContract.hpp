@@ -297,6 +297,37 @@ inline const Matrix &gathered(Matrix &out, const Matrix &in,
 
 const Connection openEdge{Gather::none, 0, 0, 1, 0, 0};
 
+// out = in with its rows gathered over rowEdge at time tr (if rows) and its
+// cols over colEdge at tc (if cols), times already offset. One pass over the
+// kept rows, so no whole rows are copied first. Serial, for use inside a
+// thread_for over many blocks.
+inline void gatherSerial(Matrix &out, const Matrix &in,
+                         const Connection &rowEdge, const bool rows, const std::size_t tr,
+                         const Connection &colEdge, const bool cols, const std::size_t tc)
+{
+    const Eigen::Index nr  = rows ? rowEdge.active : in.rows();
+    const Eigen::Index nc  = cols ? colEdge.active : in.cols();
+    const Eigen::Index sc  = nSc, low = colEdge.nLow;
+
+    out.resize(nr, nc);
+    for (Eigen::Index r = 0; r < nr; ++r)
+    {
+        const auto src = in.row(rows ? expandIndex(rowEdge, r, tr) : r);
+
+        if (!cols)
+        {
+            out.row(r) = src;
+            continue;
+        }
+        out.row(r).head(low) = src.head(low);
+        for (std::size_t h = 0; h < colEdge.nHit; ++h)
+        {
+            out.row(r).segment(low + h*sc, sc) =
+                src.segment(low + (h*colEdge.nt + tc)*sc, sc);
+        }
+    }
+}
+
 // acc += tr(a*b) over inner = a.col . b.row and closing = b.col . a.row.
 // aRowTime and aColTime are the slices behind a's row and col axes, which
 // differ when a is a running product; b is one field taken at tb.
