@@ -36,7 +36,23 @@ See the full license in the file "LICENSE" in the top level distribution directo
 BEGIN_HADRONS_NAMESPACE
 
 /******************************************************************************
- *                    Module to load all-to-all vectors                       *
+ *  Sparsen an A2A vector array onto the coarse grid of blockSize, keeping   *
+ *  the site at offsets in each block, and optionally write it to output     *
+ *  (<output>.<traj>/elem<i>.bin).                                           *
+ *                                                                            *
+ *  modeOffset and modeSize select fine[modeOffset, modeOffset + modeSize)   *
+ *  (modeSize 0 = to the end), so one block of a combined array -- the low  *
+ *  modes, or one hit -- is sparsened and written as its own stem. Every     *
+ *  coarse field is multiplied by scale (required; 1 = unchanged), e.g. nHit *
+ *  to write a V block raw after the loader applied 1/nHit.                  *
+ *                                                                            *
+ *  ioSplit (e.g. "2 2 2 1"; empty or absent = off) writes on split-grid     *
+ *  partitions of the coarse grid with that processor layout. A sparsened    *
+ *  field is too small to write efficiently from the full grid -- ~25 KB per *
+ *  rank on 64I at 512 nodes against the ~4 MB a Lustre write needs -- so    *
+ *  Grid_split gathers a batch of fields, one per partition, and each        *
+ *  partition writes its own file at once: 12.6 MB per rank on 1-node        *
+ *  partitions. Timer "IO" is the whole write.                               *
  ******************************************************************************/
 BEGIN_MODULE_NAMESPACE(MUtilities)
 
@@ -45,18 +61,20 @@ class A2ACoarseGridPar: Serializable
 public:
     GRID_SERIALIZABLE_CLASS_MEMBERS(A2ACoarseGridPar,
 				    std::string,  fine,
+				    unsigned int, modeOffset,
+				    unsigned int, modeSize,
+				    double, scale,
 				    std::vector<int>, blockSize,
 				    std::vector<int>, offsets,
-				    std::string, output);
+				    std::string, output,
+				    std::string, ioSplit);
 };
 
-template <typename FImpl, int binSize>
+template <typename FImpl>
 class TA2ACoarseGrid: public Module<A2ACoarseGridPar>
 {
 public:
     FERM_TYPE_ALIASES(FImpl,);
-  typedef typename FImpl::SiteSpinor::vector_type vector_type;
-  typedef iVector<iVector<iVector<vector_type, Nc>, Ns>, binSize > SiteSpinorSet;
 public:
     // constructor
     TA2ACoarseGrid(const std::string name);
@@ -67,46 +85,32 @@ public:
     virtual std::vector<std::string> getOutput(void);
     // setup
     virtual void setup(void);
-  template <typename FermionFieldSet>
-  void pokewrite(const std::vector<FermionField> &vec, std::vector<FermionFieldSet> &bvec);
     // execution
     virtual void execute(void);
 };
 
-MODULE_REGISTER_TMP(A2ACoarseGrid48, ARG(TA2ACoarseGrid<FIMPL, 48>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid64, ARG(TA2ACoarseGrid<FIMPL, 64>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid96, ARG(TA2ACoarseGrid<FIMPL, 96>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid144, ARG(TA2ACoarseGrid<FIMPL, 144>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid149, ARG(TA2ACoarseGrid<FIMPL, 149>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid173, ARG(TA2ACoarseGrid<FIMPL, 173>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid192, ARG(TA2ACoarseGrid<FIMPL, 192>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid196, ARG(TA2ACoarseGrid<FIMPL, 196>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid197, ARG(TA2ACoarseGrid<FIMPL, 197>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid216, ARG(TA2ACoarseGrid<FIMPL, 216>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid256, ARG(TA2ACoarseGrid<FIMPL, 256>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid221, ARG(TA2ACoarseGrid<FIMPL, 221>), MUtilities);
-MODULE_REGISTER_TMP(A2ACoarseGrid304, ARG(TA2ACoarseGrid<FIMPL, 304>), MUtilities);
+MODULE_REGISTER_TMP(A2ACoarseGrid, TA2ACoarseGrid<FIMPL>, MUtilities);
 
 /******************************************************************************
  *                       TA2ACoarseGrid implementation                        *
  ******************************************************************************/
 // constructor /////////////////////////////////////////////////////////////////
-template <typename FImpl, int binSize>
-TA2ACoarseGrid<FImpl, binSize>::TA2ACoarseGrid(const std::string name)
+template <typename FImpl>
+TA2ACoarseGrid<FImpl>::TA2ACoarseGrid(const std::string name)
 : Module<A2ACoarseGridPar>(name)
 {}
 
 // dependencies/products ///////////////////////////////////////////////////////
-template <typename FImpl, int binSize>
-std::vector<std::string> TA2ACoarseGrid<FImpl, binSize>::getInput(void)
+template <typename FImpl>
+std::vector<std::string> TA2ACoarseGrid<FImpl>::getInput(void)
 {
   std::vector<std::string> in = {par().fine};
     
   return in;
 }
 
-template <typename FImpl, int binSize>
-std::vector<std::string> TA2ACoarseGrid<FImpl, binSize>::getOutput(void)
+template <typename FImpl>
+std::vector<std::string> TA2ACoarseGrid<FImpl>::getOutput(void)
 {
   std::vector<std::string> out = {getName()};
   
@@ -114,19 +118,27 @@ std::vector<std::string> TA2ACoarseGrid<FImpl, binSize>::getOutput(void)
 }
 
 // setup ///////////////////////////////////////////////////////////////////////
-template <typename FImpl, int binSize>
-void TA2ACoarseGrid<FImpl, binSize>::setup(void)
+template <typename FImpl>
+void TA2ACoarseGrid<FImpl>::setup(void)
 {
   for( int mu = 0 ; mu < 4 ; ++mu )
     assert( par().blockSize[mu] > par().offsets[mu]);
   auto &fine   = envGet(std::vector<FermionField>, par().fine);
-  envCreate(std::vector<FermionField>, getName(), 1, fine.size(),
+  unsigned int size = (par().modeSize == 0) ? fine.size() - par().modeOffset
+                                            : par().modeSize;
+  if (par().modeOffset + size > fine.size())
+  {
+    HADRONS_ERROR(Size, "modes [" + std::to_string(par().modeOffset) + ", "
+                  + std::to_string(par().modeOffset + size) + ") exceed '"
+                  + par().fine + "' (" + std::to_string(fine.size()) + ")");
+  }
+  envCreate(std::vector<FermionField>, getName(), 1, size,
               envGetCoarseGrid(FermionField,par().blockSize));
 }
 
 // execution ///////////////////////////////////////////////////////////////////
-template <typename FImpl, int binSize>
-void TA2ACoarseGrid<FImpl, binSize>::execute(void)
+template <typename FImpl>
+void TA2ACoarseGrid<FImpl>::execute(void)
 {
   typedef typename FImpl::SiteSpinor vobj;
   typedef typename vobj::scalar_type scalar_type;
@@ -136,7 +148,9 @@ void TA2ACoarseGrid<FImpl, binSize>::execute(void)
   auto &coarse = envGet(std::vector<FermionField>, getName());
 
   GridBase *cgrid = coarse[0].Grid();
-  for ( int i = 0 ; i < fine.size() ; ++i ) {
+  unsigned int first = par().modeOffset;
+  startTimer("Sparsen");
+  for ( int i = 0 ; i < coarse.size() ; ++i ) {
     thread_for(idx,cgrid->lSites(),{
       Coordinate Site(4); Coordinate CoarseSite(4);
       cgrid->LocalIndexToLocalCoor(idx,CoarseSite);
@@ -145,31 +159,38 @@ void TA2ACoarseGrid<FImpl, binSize>::execute(void)
       Site[2] = CoarseSite[2] * par().blockSize[2] + par().offsets[2];
       Site[3] = CoarseSite[3] * par().blockSize[3] + par().offsets[3];
       SpinColourVector_s scvec;
-      peekLocalSite(scvec, fine[i], Site);
+      peekLocalSite(scvec, fine[first + i], Site);
       pokeLocalSite(scvec, coarse[i],CoarseSite);
     });
   }
+  if (par().scale != 1.0)
+  {
+    LOG(Message) << "Scaling by " << par().scale << std::endl;
+    for (auto &c: coarse)
+    {
+      c = par().scale*c;
+    }
+  }
+  stopTimer("Sparsen");
 
   // I/O if necessary
   if (!par().output.empty())
   {
-    // The write packs binSize fields into one SiteSpinorSet, so a bin that does
-    // not divide the array reads past the end of coarse on the last chunk.
-    if ( coarse.size() % binSize != 0 )
+    auto cgridIo = envGetCoarseGrid(FermionField, par().blockSize);
+
+    std::unique_ptr<GridCartesian> splitGrid;
+    if (!par().ioSplit.empty())
     {
-      HADRONS_ERROR(Size, "bin size " + std::to_string(binSize)
-                          + " does not divide the " + std::to_string(coarse.size())
-                          + " mode vector");
+      splitGrid.reset(new GridCartesian(cgridIo->FullDimensions(), cgridIo->_simd_layout,
+                                        strToVec<int>(par().ioSplit), *cgridIo));
+      LOG(Message) << "Split write: "
+                   << cgridIo->ProcessorCount()/splitGrid->ProcessorCount()
+                   << " partitions of layout " << par().ioSplit << std::endl;
     }
-    std::vector<Lattice<SiteSpinorSet> > bvec(0,envGetGrid(Lattice<SiteSpinorSet>));
-    for( int i = 0 ; i < coarse.size() ; i += binSize ) {
-      Lattice<SiteSpinorSet> tmp(cgrid);
-      for ( int j = 0 ; j < binSize ; ++j ) {
-	pokeLorentz(tmp,coarse[i+j],j);
-      }
-      bvec.push_back(tmp);
-    }
-    A2AVectorsIo::write(par().output, bvec, false, vm().getTrajectory());
+    startTimer("IO");
+    A2AVectorsIo::writeBlock(par().output, coarse, 0, coarse.size(),
+                             vm().getTrajectory(), splitGrid.get(), 0, this);
+    stopTimer("IO");
   }
 }
 

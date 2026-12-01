@@ -28,7 +28,12 @@ EXTRA_PROGRAMS = \
   Test_mf_compare           \
   Test_smear_compare        \
   Test_writer_spread        \
-  Test_a2a_io_width
+  Test_split_load           \
+  Test_split_write          \
+  Test_low_modes_blas       \
+  Test_eigenpack_split_read \
+  Test_a2a_checksum_scan    \
+  Test_mf_cast_compare
 
 CLEANFILES = $(EXTRA_PROGRAMS)
 
@@ -112,5 +117,20 @@ Test_smear_compare_LDADD=-lHadrons -lGrid
 Test_writer_spread_SOURCES=Test_writer_spread.cpp
 Test_writer_spread_LDADD=-lHadrons -lGrid
 
-Test_a2a_io_width_SOURCES=Test_a2a_io_width.cpp
-Test_a2a_io_width_LDADD=-lHadrons -lGrid
+Test_split_load_SOURCES=Test_split_load.cpp
+Test_split_load_LDADD=-lHadrons -lGrid
+
+Test_split_write_SOURCES=Test_split_write.cpp
+Test_split_write_LDADD=-lHadrons -lGrid
+
+Test_low_modes_blas_SOURCES=Test_low_modes_blas.cpp
+Test_low_modes_blas_LDADD=-lHadrons -lGrid
+
+Test_eigenpack_split_read_SOURCES=Test_eigenpack_split_read.cpp
+Test_eigenpack_split_read_LDADD=-lHadrons -lGrid
+
+Test_a2a_checksum_scan_SOURCES=Test_a2a_checksum_scan.cpp
+Test_a2a_checksum_scan_LDADD=-lHadrons -lGrid
+
+Test_mf_cast_compare_SOURCES=Test_mf_cast_compare.cpp
+Test_mf_cast_compare_LDADD=-lHadrons -lGrid

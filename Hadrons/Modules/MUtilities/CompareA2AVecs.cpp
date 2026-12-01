@@ -1,9 +1,9 @@
 /*
- * A2ALowModeBinned.cpp, part of Hadrons (https://github.com/aportelli/Hadrons)
+ * CompareA2AVecs.cpp, part of Hadrons (https://github.com/aportelli/Hadrons)
  *
  * Copyright (C) 2015 - 2026
  *
- * Author: Antonin Portelli <antonin.portelli@me.com>
+ * Author: Jonas Hildebrand <jonas.hildebrand@uconn.edu>
  *
  * Hadrons is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,18 +21,12 @@
  * See the full license in the file "LICENSE" in the top level distribution
  * directory.
  */
+
 /*  END LEGAL */
-#include <Hadrons/Modules/MUtilities/A2ALowModeBinned.hpp>
+#include <Hadrons/Modules/MUtilities/CompareA2AVecs.hpp>
 
 using namespace Grid;
 using namespace Hadrons;
 using namespace MUtilities;
 
-template class HADRONS_NAMESPACE::MUtilities::TA2ALowModeBinned<
-    FIMPL, BaseFermionEigenPack<FIMPL>, 100>;
-template class HADRONS_NAMESPACE::MUtilities::TA2ALowModeBinned<
-    FIMPL, BaseFermionEigenPack<FIMPL>, 200>;
-template class HADRONS_NAMESPACE::MUtilities::TA2ALowModeBinned<
-    ZFIMPL, BaseFermionEigenPack<ZFIMPL>, 100>;
-template class HADRONS_NAMESPACE::MUtilities::TA2ALowModeBinned<
-    ZFIMPL, BaseFermionEigenPack<ZFIMPL>, 200>;
+template class Grid::Hadrons::MUtilities::TCompareA2AVecs<FIMPL>;

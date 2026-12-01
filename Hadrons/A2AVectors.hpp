@@ -31,6 +31,7 @@
 #include <Hadrons/Global.hpp>
 #include <Hadrons/Environment.hpp>
 #include <Hadrons/Solver.hpp>
+#include <Hadrons/TimerArray.hpp>
 
 BEGIN_HADRONS_NAMESPACE
 
@@ -39,7 +40,7 @@ BEGIN_HADRONS_NAMESPACE
  *  convention: V is whatever the injected solver returns and W is the raw    *
  *  noise, so nothing here builds or touches a Schur operator. Kept separate  *
  *  from the low-mode classes below so that a high-mode-only module (e.g.     *
- *  MSolver::A2AHighModeVBinned) does not allocate their four red-black 5D    *
+ *  MSolver::A2AHighModeV) does not allocate their four red-black 5D          *
  *  scratch fields, which only the low-mode reconstruction needs.             *
  ******************************************************************************/
 template <typename FImpl>
@@ -120,11 +121,6 @@ public:
                       const FermionField &evec, const Real &eval);
     void makeLowModeW5D(FermionField &wout_4d, FermionField &wout_5d,
                         const FermionField &evec, const Real &eval);
-    // Exposes the Schur operator used internally by makeLowModeW/op_, so
-    // callers (e.g. A2ALowModeCoarseBinned's in-program eigenvector check) can
-    // validate evec_i against the exact same operator this class uses to build
-    // V/W rather than building a second one themselves.
-    SchurOperatorBase<FermionField>& op(void);
 private:
     using A2ALowModesSchurBase<FImpl>::action_;
     using A2ALowModesSchurBase<FImpl>::fGrid_;
@@ -153,8 +149,6 @@ public:
                       const FermionField &evec, const Real &eval);
     void makeLowModeW5D(FermionField &wout_4d, FermionField &wout_5d,
                         const FermionField &evec, const Real &eval);
-    // See the note on A2ALowModesSchurDiagTwo::op().
-    SchurOperatorBase<FermionField>& op(void);
 private:
     using A2ALowModesSchurBase<FImpl>::action_;
     using A2ALowModesSchurBase<FImpl>::fGrid_;
@@ -185,7 +179,7 @@ public:
                       const bool multiFile, const int trajectory = -1);
     // Write a single element under an explicit, caller-supplied index, without
     // ever holding a full std::vector<Field> resident -- used by modules that
-    // stream their output bin by bin. Always writes one file per element
+    // stream their output one vector at a time. Always writes one file per element
     // (i.e. the multiFile=true layout of write() above). The single-growing-
     // file (multiFile=false) counterpart is openWriter/writeRecord below: the
     // caller holds the ScidacWriter open across calls and streams records
@@ -193,6 +187,13 @@ public:
     template <typename Field>
     static void writeElement(const std::string fileStem, Field &elem,
                              const unsigned int index, const int trajectory = -1);
+    template <typename Field>
+    static void writeBlock(const std::string fileStem, std::vector<Field> &vec,
+                           const unsigned int offset, const unsigned int size,
+                           const int trajectory = -1,
+                           GridBase *splitGrid = nullptr,
+                           const unsigned int firstIndex = 0,
+                           TimerArray *timers = nullptr);
     template <typename Field>
     static void read(std::vector<Field> &vec, const std::string fileStem,
                      const bool multiFile, const int trajectory = -1);
@@ -218,7 +219,27 @@ public:
     static void readElement(const std::string fileStem, Field &field,
                             const unsigned int index,
                             const int trajectory = -1);
+    template <typename Field>
+    static void readBlock(const std::string fileStem, std::vector<Field> &vec,
+                          const unsigned int offset, const unsigned int size,
+                          const int trajectory = -1,
+                          GridBase *splitGrid = nullptr,
+                          const unsigned int firstIndex = 0,
+                          TimerArray *timers = nullptr);
+    static void logPartitions(const std::string &what, const unsigned int firstIndex,
+                              const unsigned int size, const unsigned int nPart,
+                              const std::vector<double> &t, const double bytes);
 private:
+    static inline void startTimer(TimerArray *timers, const std::string &name)
+    {
+        if (timers) timers->startTimer(name);
+    }
+
+    static inline void stopTimer(TimerArray *timers, const std::string &name)
+    {
+        if (timers) timers->stopTimer(name);
+    }
+
     static inline std::string vecFilename(const std::string stem, const int traj, 
                                           const bool multiFile)
     {
@@ -371,6 +392,8 @@ A2ALowModesSchurDiagTwo<FImpl>::A2ALowModesSchurDiagTwo(FMat &action)
 , op_(action)
 {}
 
+// Equals SchurRedBlackDiagTwoSolve::RedBlackSolution with src_e = 0 and
+// sol_o = evec/eval.
 template <typename FImpl>
 void A2ALowModesSchurDiagTwo<FImpl>::makeLowModeV(FermionField &vout, const FermionField &evec, const Real &eval)
 {
@@ -452,12 +475,6 @@ void A2ALowModesSchurDiagTwo<FImpl>::makeLowModeW5D(FermionField &wout_4d,
     action_.ExportPhysicalFermionSource(wout_5d, wout_4d);
 }
 
-template <typename FImpl>
-SchurOperatorBase<typename FImpl::FermionField>& A2ALowModesSchurDiagTwo<FImpl>::op(void)
-{
-    return op_;
-}
-
 /******************************************************************************
  *               A2ALowModesSchurDiagOne template implementation               *
  ******************************************************************************/
@@ -467,6 +484,8 @@ A2ALowModesSchurDiagOne<FImpl>::A2ALowModesSchurDiagOne(FMat &action)
 , op_(action)
 {}
 
+// Equals SchurRedBlackDiagOneSolve::RedBlackSolution with src_e = 0 and
+// sol_o = evec/eval.
 template <typename FImpl>
 void A2ALowModesSchurDiagOne<FImpl>::makeLowModeV(FermionField &vout, const FermionField &evec, const Real &eval)
 {
@@ -546,12 +565,6 @@ void A2ALowModesSchurDiagOne<FImpl>::makeLowModeW5D(FermionField &wout_4d,
     action_.ExportPhysicalFermionSource(wout_5d, wout_4d);
 }
 
-template <typename FImpl>
-SchurOperatorBase<typename FImpl::FermionField>& A2ALowModesSchurDiagOne<FImpl>::op(void)
-{
-    return op_;
-}
-
 /******************************************************************************
  *               all-to-all vectors I/O template implementation               *
  ******************************************************************************/
@@ -601,11 +614,77 @@ void A2AVectorsIo::writeElement(const std::string fileStem, Field &elem,
     GridBase     *grid = elem.Grid();
     ScidacWriter binWriter(grid->IsBoss());
     std::string  filename = elementFilename(fileStem, trajectory, index);
+    std::string  tmp      = filename + ".tmp";
 
     makeFileDir(filename, grid);
-    binWriter.open(filename);
+    binWriter.open(tmp);
     writeRecord(binWriter, elem, index);
     binWriter.close();
+    grid->Barrier();
+    if (grid->IsBoss() && std::rename(tmp.c_str(), filename.c_str()) != 0)
+    {
+        HADRONS_ERROR(Io, "cannot rename '" + tmp + "' to '" + filename + "'");
+    }
+    grid->Barrier();
+}
+
+template <typename Field>
+void A2AVectorsIo::writeBlock(const std::string fileStem, std::vector<Field> &vec,
+                              const unsigned int offset, const unsigned int size,
+                              const int trajectory, GridBase *splitGrid,
+                              const unsigned int firstIndex, TimerArray *timers)
+{
+    if (splitGrid == nullptr)
+    {
+        for (unsigned int i = 0; i < size; ++i)
+        {
+            startTimer(timers, "file");
+            writeElement(fileStem, vec[offset + i], firstIndex + i, trajectory);
+            stopTimer(timers, "file");
+        }
+        return;
+    }
+
+    GridBase                   *grid  = vec[offset].Grid();
+    unsigned int               nPart  = grid->ProcessorCount()/splitGrid->ProcessorCount();
+    unsigned int               part   = GridSplitVectorIndex(grid, splitGrid);
+    unsigned int               nBatch = (size + nPart - 1)/nPart;
+    double                     bytes  = static_cast<double>(grid->gSites())
+                                        *sizeof(typename Field::scalar_object);
+    Field                      split(splitGrid);
+    std::vector<const Field *> batch(nPart);
+    std::vector<double>        t(nBatch*nPart, 0.);
+
+    makeFileDir(elementFilename(fileStem, trajectory, 0), grid);
+    for (unsigned int b = 0; b < size; b += nPart)
+    {
+        for (unsigned int p = 0; p < nPart; ++p)
+        {
+            batch[p] = &vec[offset + std::min(b + p, size - 1)];
+        }
+        startTimer(timers, "split");
+        Grid_split(batch, split);
+        stopTimer(timers, "split");
+        startTimer(timers, "file");
+        if (b + part < size)
+        {
+            double dt = -usecond();
+
+            writeElement(fileStem, split, firstIndex + b + part, trajectory);
+            dt += usecond();
+            if (splitGrid->IsBoss())
+            {
+                t[b + part] = dt*1.0e-6;
+            }
+        }
+        stopTimer(timers, "file");
+        startTimer(timers, "barrier");
+        grid->Barrier();
+        stopTimer(timers, "barrier");
+    }
+    grid->GlobalSumVector(t.data(), t.size());
+    logPartitions("Write " + fileStem.substr(fileStem.find_last_of('/') + 1),
+                  firstIndex, size, nPart, t, bytes);
 }
 
 template <typename Field>
@@ -706,6 +785,145 @@ void A2AVectorsIo::readElement(const std::string fileStem, Field &field,
     reader.open(filename);
     readRecord(reader, field, index);
     reader.close();
+}
+
+template <typename Field>
+void A2AVectorsIo::readBlock(const std::string fileStem, std::vector<Field> &vec,
+                             const unsigned int offset, const unsigned int size,
+                             const int trajectory, GridBase *splitGrid,
+                             const unsigned int firstIndex, TimerArray *timers)
+{
+    if (splitGrid == nullptr)
+    {
+        for (unsigned int i = 0; i < size; ++i)
+        {
+            startTimer(timers, "file");
+            readElement(fileStem, vec[offset + i], firstIndex + i, trajectory);
+            stopTimer(timers, "file");
+        }
+        return;
+    }
+
+    GridBase            *grid  = vec[offset].Grid();
+    unsigned int        nPart  = grid->ProcessorCount()/splitGrid->ProcessorCount();
+    unsigned int        part   = GridSplitVectorIndex(grid, splitGrid);
+    unsigned int        nBatch = (size + nPart - 1)/nPart;
+    double              bytes  = static_cast<double>(grid->gSites())
+                                 *sizeof(typename Field::scalar_object);
+    Field               split(splitGrid);
+    std::vector<Field>  batch(nPart, grid);
+    std::vector<double> t(nBatch*nPart, 0.);
+
+    for (unsigned int b = 0; b < size; b += nPart)
+    {
+        startTimer(timers, "file");
+        if (b + part < size)
+        {
+            double dt = -usecond();
+
+            readElement(fileStem, split, firstIndex + b + part, trajectory);
+            dt += usecond();
+            if (splitGrid->IsBoss())
+            {
+                t[b + part] = dt*1.0e-6;
+            }
+        }
+        stopTimer(timers, "file");
+        startTimer(timers, "barrier");
+        grid->Barrier();
+        stopTimer(timers, "barrier");
+        startTimer(timers, "unsplit");
+        Grid_unsplit(batch, split);
+        for (unsigned int p = 0; p < nPart && b + p < size; ++p)
+        {
+            std::swap(vec[offset + b + p], batch[p]);
+        }
+        stopTimer(timers, "unsplit");
+    }
+    grid->GlobalSumVector(t.data(), t.size());
+    logPartitions("Read " + fileStem.substr(fileStem.find_last_of('/') + 1),
+                  firstIndex, size, nPart, t, bytes);
+}
+
+inline void A2AVectorsIo::logPartitions(const std::string &what,
+                                        const unsigned int firstIndex,
+                                        const unsigned int size,
+                                        const unsigned int nPart,
+                                        const std::vector<double> &t,
+                                        const double bytes)
+{
+    unsigned int              nBatch = (size + nPart - 1)/nPart;
+    double                    MB     = 1024.*1024.;
+    std::vector<unsigned int> ks;
+    std::string               cost;
+
+    for (unsigned int k = 0; k < nBatch; ++k)
+    {
+        unsigned int       b    = k*nPart;
+        unsigned int       n    = std::min(nPart, size - b);
+        unsigned int       fast = 0, slow = 0;
+        double             tSum = 0.;
+        std::ostringstream line;
+
+        for (unsigned int p = 0; p < n; ++p)
+        {
+            tSum += t[b + p];
+            if (t[b + p] < t[b + fast]) fast = p;
+            if (t[b + p] > t[b + slow]) slow = p;
+        }
+
+        auto timing = [&](const double tp)
+        {
+            line << std::setprecision(3) << tp << " s "
+                 << std::setprecision(1) << bytes/tp/MB << " MB/s";
+        };
+        auto partition = [&](const std::string &label, const unsigned int p)
+        {
+            line << label << " p" << p << " (elem" << firstIndex + b + p << ") ";
+            timing(t[b + p]);
+        };
+
+        line << std::fixed << what << " elem" << firstIndex + b << "-"
+             << firstIndex + b + n - 1 << ": ";
+        partition("fastest", fast);
+        line << ", ";
+        partition("slowest", slow);
+        line << ", mean ";
+        timing(tSum/n);
+        line << ", aggregate " << n*bytes/t[b + slow]/MB << " MB/s";
+        LOG(Message) << line.str() << std::endl;
+    }
+
+    for (unsigned int k: {1u, 4u, 8u})
+    {
+        if (k < nBatch) ks.push_back(k);
+    }
+    ks.push_back(nBatch);
+    for (unsigned int k: ks)
+    {
+        double total = 0.;
+
+        for (unsigned int g = 0; g < nBatch; g += k)
+        {
+            double worst = 0.;
+
+            for (unsigned int p = 0; p < nPart; ++p)
+            {
+                double sum = 0.;
+
+                for (unsigned int j = g; j < std::min(g + k, nBatch); ++j)
+                {
+                    sum += t[j*nPart + p];
+                }
+                worst = std::max(worst, sum);
+            }
+            total += worst;
+        }
+        cost += " " + std::to_string(k) + ": " + std::to_string(total) + " s";
+    }
+    LOG(Message) << what << ": " << nBatch << " batches on " << nPart
+                 << " partitions, file time if synced every k batches:"
+                 << cost << std::endl;
 }
 
 END_HADRONS_NAMESPACE
