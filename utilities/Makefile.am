@@ -3,7 +3,11 @@ AM_CXXFLAGS += -I$(top_srcdir)
 
 bin_PROGRAMS = \
   HadronsXmlRun              \
-  HadronsXmlValidate
+  HadronsXmlValidate         \
+  HadronsContractor          \
+  ContractorDense            \
+  BubbleContractorDense      \
+  K2pipiContractor
 
 EXTRA_PROGRAMS = \
   HadronsContractor          \
@@ -53,6 +57,9 @@ HadronsContractor_DEPENDENCIES = $(top_builddir)/Hadrons/libHadrons.a
 
 ContractorDense_SOURCES = ContractorDense.cpp
 ContractorDense_LDADD   = -lHadrons -lGrid
+
+BubbleContractorDense_SOURCES = BubbleContractorDense.cpp
+BubbleContractorDense_LDADD   = -lHadrons -lGrid
 
 FlexibleContractor_SOURCES = FlexibleContractor.cpp
 FlexibleContractor_LDADD   = -lHadrons -lGrid
