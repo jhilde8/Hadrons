@@ -26,6 +26,8 @@ EXTRA_PROGRAMS = \
   FlexibleContractorDense    \
   BubbleContractorDense      \
   K2pipiContractorDense      \
+  FlexibleContractorDenseCast \
+  K2pipiContractorDenseCast  \
   A2AMesonFieldProduct       \
   FlexibleContractorDWC      \
   BubbleContractorDWC        \
@@ -58,9 +60,6 @@ HadronsContractor_DEPENDENCIES = $(top_builddir)/Hadrons/libHadrons.a
 ContractorDense_SOURCES = ContractorDense.cpp
 ContractorDense_LDADD   = -lHadrons -lGrid
 
-BubbleContractorDense_SOURCES = BubbleContractorDense.cpp
-BubbleContractorDense_LDADD   = -lHadrons -lGrid
-
 FlexibleContractor_SOURCES = FlexibleContractor.cpp
 FlexibleContractor_LDADD   = -lHadrons -lGrid
 
@@ -84,6 +83,12 @@ BubbleContractorDense_LDADD   = -lHadrons -lGrid
 
 K2pipiContractorDense_SOURCES = K2pipiContractorDense.cpp A2ADenseContract.hpp
 K2pipiContractorDense_LDADD   = -lHadrons -lGrid
+
+FlexibleContractorDenseCast_SOURCES = FlexibleContractorDenseCast.cpp A2ADenseContract.hpp
+FlexibleContractorDenseCast_LDADD   = -lHadrons -lGrid
+
+K2pipiContractorDenseCast_SOURCES = K2pipiContractorDenseCast.cpp A2ADenseContract.hpp
+K2pipiContractorDenseCast_LDADD   = -lHadrons -lGrid
 
 A2AMesonFieldProduct_SOURCES = A2AMesonFieldProduct.cpp
 A2AMesonFieldProduct_LDADD   = -lHadrons -lGrid
