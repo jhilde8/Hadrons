@@ -33,7 +33,8 @@ EXTRA_PROGRAMS = \
   Test_low_modes_blas       \
   Test_eigenpack_split_read \
   Test_a2a_checksum_scan    \
-  Test_mf_cast_compare
+  Test_mf_cast_compare      \
+  Test_figure8_compare
 
 CLEANFILES = $(EXTRA_PROGRAMS)
 
@@ -134,3 +135,6 @@ Test_a2a_checksum_scan_LDADD=-lHadrons -lGrid
 
 Test_mf_cast_compare_SOURCES=Test_mf_cast_compare.cpp
 Test_mf_cast_compare_LDADD=-lHadrons -lGrid
+
+Test_figure8_compare_SOURCES=Test_figure8_compare.cpp
+Test_figure8_compare_LDADD=-lHadrons -lGrid
