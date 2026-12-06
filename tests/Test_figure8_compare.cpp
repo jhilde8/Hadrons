@@ -36,7 +36,13 @@
  *   mpirun -n 8 ./Test_figure8_compare --grid 8.8.8.16 --mpi 2.2.2.1 --seed "1 2 3 4" \
  *          --nlow 4 --nlows 2 --nhit 2 --th 14 --dmin 0 --dmax 3
  *
- * Masaaki's modules require MPI_t = SIMD_t = 1.
+ * Masaaki's modules require MPI_t = SIMD_t = 1, and Hadrons puts SIMD lanes
+ * in t first by default, so run with
+ *   export HADRONS_SIMD_MASK="1 1 1 0"
+ * On a GPU build (4 vComplexD lanes) that gives the layout [1 2 2 1]. Hadrons'
+ * red-black grids then need local x even and local y, z multiples of 4: on
+ * 8.8.8.16 at most --mpi 4.2.2.1; for more ranks enlarge the spatial volume,
+ * e.g. --grid 8.16.16.16 --mpi 4.4.2.1.
  */
 
 #define HADRONS_A2AM_IO_TYPE ComplexD
@@ -221,6 +227,11 @@ int main(int argc, char *argv[])
     closer("fq_A",  "loopA_pi", "loopA_K");
     closer("fq_B",  "loopB_pi", "loopB_K");
     closer("fq_AB", "loopA_pi", "loopB_K");
+
+    if (Hadrons::mkdir("fq_out"))
+    {
+        HADRONS_ERROR(Io, "cannot create directory 'fq_out'");
+    }
 
     application.run();
 
