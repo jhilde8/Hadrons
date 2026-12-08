@@ -14,9 +14,11 @@
  * modules cannot (MPI_t > 1, SIMD_t > 1) and the closer's ring reduce and
  * gather along t are exercised against his route B (fq_B).
  *
- * Same inputs: the RandomFermions modules are created in the same order
- * (V_l, W_l, V_s, W_s) from the same --seed, and Grid's parallel RNG is
- * independent of the decomposition, so both jobs hold identical vectors.
+ * Same inputs: each module's 4D RNG is seeded from the string
+ * "<runId>-<module name>-<traj>" (ModuleBase::rng4d), not from --seed, so
+ * runId and the RandomFermions names (V_l, W_l, V_s, W_s) must match
+ * Test_figure8_compare. Grid's parallel RNG is independent of the
+ * decomposition, so both jobs then hold identical vectors.
  * The meson fields come from A2AMesonField with the same parameters, but
  * written timeSliceIO, the layout A2AFigureEight reads.
  *
@@ -25,11 +27,20 @@
  * covers Masaaki's window th + [dmin, dmax].
  *
  * This is also the executable for performance work on our path: it runs
- * none of Masaaki's modules.
+ * none of Masaaki's modules. Scaling options, all defaulting to the
+ * regression setup above:
+ *   --translations  t_K list or ranges, e.g. "0..127" (default --th)
+ *   --tseps         e.g. "16 24 32" (default --dmax)
+ *   --nmom N        the first N of the 27 momenta with components in
+ *                   {-1, 0, 1}, ordered by p^2 with (0,0,0) first (default 1)
+ *   --broadcast 1   kaon field at (0,0,0) only, broadcast to every pion p
+ *                   (type 2 shape); 0 pairs p with p (default 0)
+ * The (0,0,0), t_K = --th, tsep = --dmax slice is unchanged by all of them,
+ * so a scaled run still diffs against the small regression's fq_B.
  *
  * Output: fq_out/fig8_Gamma5_0_0_0_t<dmax>.0.h5. Compare against fq_B from
- * a Test_figure8_compare run with the same --grid, --seed, --nlow, --nlows,
- * --nhit, --th, --dmin, --dmax, --gammas:
+ * a Test_figure8_compare run with the same --grid, --nlow, --nlows, --nhit,
+ * --th, --dmax, --gammas:
  *   python3 PyXmlGen/tests/diff_figure8.py --ref-dir <masaaki>/fq_out \
  *       --dir fq_out --ref fq_B --fig8 fig8 --ioname Gamma5_0_0_0 \
  *       --tsep <dmax> --th <th> --dmin <dmin>
@@ -66,6 +77,7 @@ struct LoopType
 {
     std::string name;
     std::string v;
+    int         nmom;
 };
 
 int main(int argc, char *argv[])
@@ -83,7 +95,7 @@ int main(int argc, char *argv[])
     globalPar.trajCounter.start    = 0;
     globalPar.trajCounter.end      = 1;
     globalPar.trajCounter.step     = 1;
-    globalPar.runId                = "figure8_gpu";
+    globalPar.runId                = "figure8_regression";
     globalPar.scheduler.schedulerType = "naive";
     globalPar.genetic.maxGen       = 1000;
     globalPar.genetic.maxCstGen    = 200;
@@ -101,11 +113,53 @@ int main(int argc, char *argv[])
     int maxRows         = optInt(argv, argv + argc, "--maxRows",    8);
     int maxBatches      = optInt(argv, argv + argc, "--maxBatches", 2);
     int loopKernel      = optInt(argv, argv + argc, "--loopKernel", 0);
+    int nmom            = optInt(argv, argv + argc, "--nmom",       1);
+    int broadcast       = optInt(argv, argv + argc, "--broadcast",  0);
     std::string gammas  = optStr(argv, argv + argc, "--gammas",
                                  "GammaMU GammaMUGamma5 Identity Gamma5");
+    std::string trans   = optStr(argv, argv + argc, "--translations", std::to_string(th));
+    std::string tseps   = optStr(argv, argv + argc, "--tseps",        std::to_string(dmax));
     std::string mfGamma = "Gamma5";
-    std::string mfName  = mfGamma + "_0_0_0";
     const int   nI      = nLow + nHit*nsc;
+
+    // The 27 momenta with components in {-1, 0, 1}, stably ordered by p^2.
+    std::vector<std::array<int, 3>> moms;
+    for (int x = -1; x <= 1; ++x)
+    for (int y = -1; y <= 1; ++y)
+    for (int z = -1; z <= 1; ++z)
+    {
+        moms.push_back({x, y, z});
+    }
+    std::stable_sort(moms.begin(), moms.end(), [](const std::array<int, 3> &a,
+                                                  const std::array<int, 3> &b)
+    {
+        return a[0]*a[0] + a[1]*a[1] + a[2]*a[2] < b[0]*b[0] + b[1]*b[1] + b[2]*b[2];
+    });
+    assert(nmom >= 1 && nmom <= (int)moms.size());
+    moms.resize(nmom);
+
+    // A2AMesonField's par strings and ionames for the first n momenta.
+    auto momPar = [&moms](const int n)
+    {
+        std::vector<std::string> v;
+        for (int m = 0; m < n; ++m)
+        {
+            v.push_back(std::to_string(moms[m][0]) + " " + std::to_string(moms[m][1])
+                        + " " + std::to_string(moms[m][2]));
+        }
+        return v;
+    };
+    auto ionames = [&moms, &mfGamma](const int n)
+    {
+        std::string s;
+        for (int m = 0; m < n; ++m)
+        {
+            s += (m ? " " : "") + mfGamma + "_" + std::to_string(moms[m][0]) + "_"
+                 + std::to_string(moms[m][1]) + "_" + std::to_string(moms[m][2]);
+        }
+        return s;
+    };
+    const int nmomK = broadcast ? 1 : nmom;
 
     MUtilities::RandomVectorsPar rv;
     rv.Ls = 1; rv.output = ""; rv.multiFile = false;
@@ -114,7 +168,7 @@ int main(int argc, char *argv[])
     rv.size = nLowS + nHit*nt*nsc; application.createModule<MUtilities::RandomFermions>("V_s", rv);
     rv.size = nLowS + nHit*nsc;    application.createModule<MUtilities::RandomFermions>("W_s", rv);
 
-    std::vector<LoopType> types = {{"pi", "V_l"}, {"K", "V_s"}};
+    std::vector<LoopType> types = {{"pi", "V_l", nmom}, {"K", "V_s", nmomK}};
 
     for (auto &lt: types)
     {
@@ -125,7 +179,7 @@ int main(int argc, char *argv[])
         mfPar.right       = lt.v;
         mfPar.output      = "mf_" + lt.name;
         mfPar.gammas      = mfGamma;
-        mfPar.mom         = {"0 0 0"};
+        mfPar.mom         = momPar(lt.nmom);
         mfPar.timeSliceIO = true;
         application.createModule<MContraction::A2AMesonField>("mf_" + lt.name, mfPar);
     }
@@ -136,10 +190,10 @@ int main(int argc, char *argv[])
     f8.w2           = "W_s";
     f8.mes1         = "mf_pi";
     f8.mes2         = "mf_K";
-    f8.ionames1     = mfName;
-    f8.ionames2     = mfName;
-    f8.translations = std::to_string(th);
-    f8.tseps        = std::to_string(dmax);
+    f8.ionames1     = ionames(nmom);
+    f8.ionames2     = ionames(nmomK);
+    f8.translations = trans;
+    f8.tseps        = tseps;
     f8.gammas1      = gammas;
     f8.gammas2      = gammas;
     f8.maxRows      = maxRows;
