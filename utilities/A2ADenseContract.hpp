@@ -546,6 +546,13 @@ inline bool checkProductMetadata(const std::string &filename, const MatrixPar &p
 // One field opened for slice-by-slice reading: shape, type and product
 // metadata are checked once by openSliceReader. Each read reopens its file
 // (the slice file with timeSliceIO), so no handle is held between reads.
+// A slice file (timeSliceIO) is opened with the core driver: HDF5 reads it
+// whole into memory in large sequential reads at open, and the chunks are
+// then decoded from memory. Read chunk by chunk from Lustre instead, a slice
+// ran ~12x slower than a plain sequential read of its file. The cost is one
+// copy of the file in memory while the slice is read. A single file holding
+// every timeslice keeps the default driver, since the core driver would load
+// all of it for each slice.
 struct SliceReader
 {
     MatrixPar    par;
@@ -555,11 +562,18 @@ struct SliceReader
 
     void read(Matrix &m, const unsigned int t) const
     {
-        const std::string fn   = par.timeSliceIO ? sliceFilename(par.file, t) : par.file;
-        H5NS::H5File      file(fn, H5F_ACC_RDONLY);
-        auto              data = file.openGroup(par.dataset).openDataSet(HADRONS_A2AM_NAME);
-        const SliceDims   d    = readDims(data, fn);
-        const hsize_t     nts  = par.timeSliceIO ? 1 : nt;
+        const std::string     fn = par.timeSliceIO ? sliceFilename(par.file, t) : par.file;
+        H5NS::FileAccPropList fapl;
+
+        if (par.timeSliceIO)
+        {
+            fapl.setCore(64*1024*1024, false);
+        }
+
+        H5NS::H5File    file(fn, H5F_ACC_RDONLY, H5NS::FileCreatPropList::DEFAULT, fapl);
+        auto            data = file.openGroup(par.dataset).openDataSet(HADRONS_A2AM_NAME);
+        const SliceDims d    = readDims(data, fn);
+        const hsize_t   nts  = par.timeSliceIO ? 1 : nt;
 
         if ((d.nt != nts) or (d.ni != row.size) or (d.nj != col.size))
         {
