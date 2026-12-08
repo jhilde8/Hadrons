@@ -34,7 +34,8 @@ EXTRA_PROGRAMS = \
   Test_eigenpack_split_read \
   Test_a2a_checksum_scan    \
   Test_mf_cast_compare      \
-  Test_figure8_compare
+  Test_figure8_compare      \
+  Test_figure8_gpu
 
 CLEANFILES = $(EXTRA_PROGRAMS)
 
@@ -138,3 +139,6 @@ Test_mf_cast_compare_LDADD=-lHadrons -lGrid
 
 Test_figure8_compare_SOURCES=Test_figure8_compare.cpp
 Test_figure8_compare_LDADD=-lHadrons -lGrid
+
+Test_figure8_gpu_SOURCES=Test_figure8_gpu.cpp
+Test_figure8_gpu_LDADD=-lHadrons -lGrid
