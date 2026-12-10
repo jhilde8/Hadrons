@@ -128,6 +128,8 @@ void TLoadProp<Impl>::execute(void)
     LOG(Message) << "  NERSC    " << nersc_csum << std::endl;
     LOG(Message) << "  SciDAC A " << scidac_csuma << std::endl;
     LOG(Message) << "  SciDAC B " << scidac_csumb << std::endl;
+    // Compare with the norm2 the writing job's loop construction logged.
+    LOG(Message) << "Field norm2 = " << norm2(U) << std::endl;
 }
 
 END_MODULE_NAMESPACE
