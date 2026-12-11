@@ -35,6 +35,8 @@
  *                   {-1, 0, 1}, ordered by p^2 with (0,0,0) first (default 1)
  *   --broadcast 1   kaon field at (0,0,0) only, broadcast to every pion p
  *                   (type 2 shape); 0 pairs p with p (default 0)
+ *   --rightBlock N  A2AMesonField right block, which also sets the HDF5
+ *                   chunk of the timeSliceIO files (default 16)
  * The (0,0,0), t_K = --th, tsep = --dmax slice is unchanged by all of them,
  * so a scaled run still diffs against the small regression's fq_B.
  *
@@ -115,6 +117,7 @@ int main(int argc, char *argv[])
     int loopKernel      = optInt(argv, argv + argc, "--loopKernel", 0);
     int nmom            = optInt(argv, argv + argc, "--nmom",       1);
     int broadcast       = optInt(argv, argv + argc, "--broadcast",  0);
+    int rightBlock      = optInt(argv, argv + argc, "--rightBlock", 16);
     std::string gammas  = optStr(argv, argv + argc, "--gammas",
                                  "GammaMU GammaMUGamma5 Identity Gamma5");
     std::string trans   = optStr(argv, argv + argc, "--translations", std::to_string(th));
@@ -174,7 +177,7 @@ int main(int argc, char *argv[])
     {
         MContraction::A2AMesonFieldPar mfPar;
         mfPar.leftBlock   = nI;
-        mfPar.rightBlock  = 16;
+        mfPar.rightBlock  = rightBlock;
         mfPar.left        = "W_l";
         mfPar.right       = lt.v;
         mfPar.output      = "mf_" + lt.name;
