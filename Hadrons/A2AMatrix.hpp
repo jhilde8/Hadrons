@@ -131,8 +131,12 @@ public:
     template <template <class> class Vec, typename VecT>
     void load(Vec<VecT> &v, double *tRead = nullptr, GridBase *grid = nullptr, std::string datasetName="");
     // One timeslice from a file that holds exactly one, as written under
-    // A2AMesonField's timeSliceIO layout. load() always fills [0, nt_) of its
-    // container and so cannot place a slice at an arbitrary index.
+    // A2AMesonField's timeSliceIO layout, read by the calling rank alone (no
+    // communication). load() always fills [0, nt_) of its container and so
+    // cannot place a slice at an arbitrary index. loadSlicesDistributed
+    // spreads these reads over ranks and broadcasts the results.
+    void readSlice(A2AMatrix<T> &m, std::string datasetName="");
+    // readSlice on the boss, broadcast over grid if given.
     template <typename MatType>
     void loadSlice(MatType &m, double *tRead = nullptr, GridBase *grid = nullptr, std::string datasetName="");
 private:
@@ -936,53 +940,39 @@ void A2AMatrixIo<T>::load(Vec<VecT> &v, double *tRead, GridBase *grid, std::stri
 }
 
 template <typename T>
-template <typename MatType>
-void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::string datasetName)
+void A2AMatrixIo<T>::readSlice(A2AMatrix<T> &m, std::string datasetName)
 {
 #ifdef HAVE_HDF5
     std::vector<hsize_t> hdim;
-    H5NS::DataSet        dataset;
-    H5NS::DataSpace      dataspace;
-    H5NS::CompType       datatype;
 
     if(datasetName.empty()){
         datasetName = HADRONS_A2AM_NAME;
     }
 
-    if (!(grid) || grid->IsBoss())
+    Hdf5Reader reader(filename_);
+    push(reader, dataname_);
+    auto &group = reader.getGroup();
+    H5NS::DataSet   dataset   = group.openDataSet(datasetName);
+    H5NS::CompType  datatype  = dataset.getCompType();
+    H5NS::DataSpace dataspace = dataset.getSpace();
+    hdim.resize(dataspace.getSimpleExtentNdims());
+    dataspace.getSimpleExtentDims(hdim.data());
+    if (hdim[0] != 1)
     {
-        Hdf5Reader reader(filename_);
-        push(reader, dataname_);
-        auto &group = reader.getGroup();
-        dataset = group.openDataSet(datasetName);
-        datatype = dataset.getCompType();
-        dataspace = dataset.getSpace();
-        hdim.resize(dataspace.getSimpleExtentNdims());
-        dataspace.getSimpleExtentDims(hdim.data());
-        if (hdim[0] != 1)
-        {
-            HADRONS_ERROR(Size, "'" + filename_ + "' holds "
-                + std::to_string(hdim[0])
-                + " timeslices, expected 1 (not a timeSliceIO file?)");
-        }
-        if ((ni_*nj_ != 0) and ((hdim[1] != ni_) or (hdim[2] != nj_)))
-        {
-            HADRONS_ERROR(Size, "all-to-all matrix size mismatch (got "
-                + std::to_string(hdim[1]) + "x" + std::to_string(hdim[2])
-                + ", expected " + std::to_string(ni_) + "x"
-                + std::to_string(nj_) + ")");
-        }
-        ni_ = hdim[1];
-        nj_ = hdim[2];
+        HADRONS_ERROR(Size, "'" + filename_ + "' holds "
+            + std::to_string(hdim[0])
+            + " timeslices, expected 1 (not a timeSliceIO file?)");
     }
-    if (grid)
+    if ((ni_*nj_ != 0) and ((hdim[1] != ni_) or (hdim[2] != nj_)))
     {
-        grid->Broadcast(grid->BossRank(), &ni_, sizeof(unsigned int));
-        grid->Broadcast(grid->BossRank(), &nj_, sizeof(unsigned int));
+        HADRONS_ERROR(Size, "all-to-all matrix size mismatch (got "
+            + std::to_string(hdim[1]) + "x" + std::to_string(hdim[2])
+            + ", expected " + std::to_string(ni_) + "x"
+            + std::to_string(nj_) + ")");
     }
+    ni_ = hdim[1];
+    nj_ = hdim[2];
 
-    A2AMatrix<T>         buf(ni_, nj_);
-    int broadcastSize =  sizeof(T) * buf.size();
     std::vector<hsize_t> count    = {1, static_cast<hsize_t>(ni_),
                                      static_cast<hsize_t>(nj_)},
                          offset   = {0, 0, 0},
@@ -992,22 +982,131 @@ void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::s
                                      static_cast<hsize_t>(nj_)};
     H5NS::DataSpace      memspace(memCount.size(), memCount.data());
 
-    if (tRead) *tRead -= usecond();
-    if (!(grid) || grid->IsBoss())
-    {
-        dataspace.selectHyperslab(H5S_SELECT_SET, count.data(), offset.data(),
-                                  stride.data(), block.data());
-        dataset.read(buf.data(), datatype, memspace, dataspace);
-    }
-    if (grid)
-    {
-        grid->Broadcast(grid->BossRank(), buf.data(), broadcastSize);
-    }
-    if (tRead) *tRead += usecond();
-    m = buf;
+    m.resize(ni_, nj_);
+    dataspace.selectHyperslab(H5S_SELECT_SET, count.data(), offset.data(),
+                              stride.data(), block.data());
+    dataset.read(m.data(), datatype, memspace, dataspace);
 #else
     HADRONS_ERROR(Implementation, "all-to-all matrix I/O needs HDF5 library");
 #endif
+}
+
+template <typename T>
+template <typename MatType>
+void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::string datasetName)
+{
+    A2AMatrix<T> buf;
+
+    if (tRead) *tRead -= usecond();
+    if (!(grid) || grid->IsBoss())
+    {
+        readSlice(buf, datasetName);
+    }
+    if (grid)
+    {
+        grid->Broadcast(grid->BossRank(), &ni_, sizeof(unsigned int));
+        grid->Broadcast(grid->BossRank(), &nj_, sizeof(unsigned int));
+        buf.resize(ni_, nj_);
+        grid->Broadcast(grid->BossRank(), buf.data(), sizeof(T)*buf.size());
+    }
+    if (tRead) *tRead += usecond();
+    m = buf;
+}
+
+/******************************************************************************
+ *          Distributed load of single-timeslice (timeSliceIO) matrices       *
+ ******************************************************************************/
+// Totals over calls of loadSlicesDistributed, in microseconds and bytes.
+// read is this rank's own HDF5 time (zero on ranks that read nothing);
+// bcast and cast are wall time, the same on every rank. files and bytes
+// count every file of every call once.
+struct A2AMatrixLoadTimings
+{
+    double   read{0.}, bcast{0.}, cast{0.};
+    uint64_t files{0}, bytes{0};
+};
+
+// Reader rank of each of nFiles files: round-robin over the nodes of grid
+// (file f on node f % nNodes), then over the ranks within a node on later
+// passes, so the first nNodes files all land on different nodes.
+inline std::vector<int> A2AMatrixReaders(GridBase *grid, const unsigned int nFiles)
+{
+    const int             nRank = grid->ProcessorCount();
+    const int             me    = grid->ThisRank();
+    std::vector<uint64_t> node(nRank, 0);
+
+    node[me] = GlobalSharedMemory::WorldNode;
+    grid->GlobalSumVector(node.data(), nRank);
+
+    std::map<uint64_t, std::vector<int>> ranksOf;
+    for (int r = 0; r < nRank; ++r) ranksOf[node[r]].push_back(r);
+    std::vector<std::vector<int>> nodes;
+    for (auto &n: ranksOf) nodes.push_back(n.second);
+
+    std::vector<int> reader(nFiles);
+    for (unsigned int f = 0; f < nFiles; ++f)
+    {
+        const auto &ranks = nodes[f % nodes.size()];
+        reader[f] = ranks[(f / nodes.size()) % ranks.size()];
+    }
+
+    return reader;
+}
+
+// Every file of io (one timeslice each) on every rank of grid, as out[f]
+// in OutT. Each file is read by one rank (A2AMatrixReaders), so the opens
+// and reads overlap; every rank then receives each file by a broadcast
+// from its reader and casts it on arrival, so only the readers' own files
+// are ever held in the file type T.
+template <typename T, typename OutT>
+void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
+                           std::vector<A2AMatrixIo<T>> &io,
+                           GridBase *grid,
+                           A2AMatrixLoadTimings *timings = nullptr)
+{
+    const unsigned int        nFiles = io.size();
+    const std::vector<int>    reader = A2AMatrixReaders(grid, nFiles);
+    const int                 me     = grid->ThisRank();
+    std::vector<A2AMatrix<T>> own(nFiles);
+    A2AMatrix<T>              buf;
+    double                    t;
+
+    out.resize(nFiles);
+
+    t = usecond();
+    for (unsigned int f = 0; f < nFiles; ++f)
+    {
+        if (reader[f] == me) io[f].readSlice(own[f]);
+    }
+    if (timings) timings->read += usecond() - t;
+
+    for (unsigned int f = 0; f < nFiles; ++f)
+    {
+        const bool    mine   = (reader[f] == me);
+        A2AMatrix<T> &m      = mine ? own[f] : buf;
+        unsigned int  dim[2] = {0, 0};
+
+        t = usecond();
+        if (mine)
+        {
+            dim[0] = m.rows();
+            dim[1] = m.cols();
+        }
+        grid->Broadcast(reader[f], dim, sizeof(dim));
+        if (!mine) m.resize(dim[0], dim[1]);
+        grid->Broadcast(reader[f], m.data(), sizeof(T)*m.size());
+        if (timings) timings->bcast += usecond() - t;
+
+        t = usecond();
+        out[f] = m.template cast<OutT>();
+        if (mine) m.resize(0, 0);
+        if (timings)
+        {
+            timings->cast  += usecond() - t;
+            timings->files += 1;
+            timings->bytes += sizeof(T)*out[f].size();
+        }
+    }
 }
 
 /******************************************************************************

@@ -69,7 +69,9 @@ BEGIN_HADRONS_NAMESPACE
  *  rows = the W1 modes (left), columns = the expanded V of the loop's
  *  flavour (right). ionames1 lists one ioname per momentum p; ionames2
  *  lists either as many (p paired with p) or one (broadcast to every p).
- *  Every rank reads every t_K, since the boss reads and broadcasts.
+ *  Every rank needs every t_K: the files of one t_K are read concurrently,
+ *  one per reader rank spread over the nodes, and broadcast
+ *  (loadSlicesDistributed).
  *
  *  gammas1/gammas2 pair by position as in A2AFourQuarkContractionMT;
  *  GammaMU and GammaMUGamma5 sum their four components.
@@ -379,21 +381,29 @@ void TA2AFigureEight<FImpl>::execute(void)
         return cols;
     };
 
-    double tRead = 0.;
-    A2AMatrix<HADRONS_A2AM_IO_TYPE>  mio;
-    std::vector<A2AMatrix<ComplexD>> mes1(nmom1), mes2(nmom2);
-    auto readMes = [&](const std::string &stem, const std::vector<std::string> &ionames,
-                       const int tK, const int cols, std::vector<A2AMatrix<ComplexD>> &mats)
+    A2AMatrixLoadTimings             ioTimings;
+    std::vector<A2AMatrix<ComplexD>> mes1(nmom1), mes2(nmom2), mesAll;
+    auto addFiles = [&](std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> &io,
+                        const std::string &stem, const std::vector<std::string> &ionames,
+                        const int tK, const int cols)
     {
-        for (unsigned int p = 0; p < ionames.size(); ++p)
+        for (auto &ioname: ionames)
         {
             std::stringstream ss;
-            ss << stem << "." << vm().getTrajectory() << "/" << ionames[p]
+            ss << stem << "." << vm().getTrajectory() << "/" << ioname
                << ".t" << std::setfill('0') << std::setw(4) << tK << ".h5";
-            A2AMatrixIo<HADRONS_A2AM_IO_TYPE> io(ss.str(), ionames[p], 1, nW1, cols);
-            io.loadSlice(mio, &tRead, grid);
-            mats[p] = mio.template cast<ComplexD>();
+            io.emplace_back(ss.str(), ioname, 1, nW1, cols);
         }
+    };
+    // Both meson fields of one t_K in a single distributed load.
+    auto readMes = [&](const int tK)
+    {
+        std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> io;
+        addFiles(io, par().mes1, ionames1_, tK, cols1);
+        addFiles(io, par().mes2, ionames2_, tK, cols2);
+        loadSlicesDistributed(mesAll, io, grid, &ioTimings);
+        for (int p = 0; p < nmom1; ++p) mes1[p] = std::move(mesAll[p]);
+        for (int p = 0; p < nmom2; ++p) mes2[p] = std::move(mesAll[nmom1 + p]);
     };
     auto loadMes = [&](const int mfIndex, std::vector<A2AMatrix<ComplexD>> &mats, const int cols)
     {
@@ -408,10 +418,9 @@ void TA2AFigureEight<FImpl>::execute(void)
 
     for (int tK: translations_)
     {
-        // Every rank reads every t_K: loadSlice broadcasts from the boss.
+        // Collective: every rank takes part even if it skips this t_K.
         startTimer("Read meson fields");
-        readMes(par().mes1, ionames1_, tK, cols1, mes1);
-        readMes(par().mes2, ionames2_, tK, cols2, mes2);
+        readMes(tK);
         stopTimer("Read meson fields");
 
         std::vector<int> ops;
@@ -489,7 +498,16 @@ void TA2AFigureEight<FImpl>::execute(void)
     // The VM keeps this module until the job ends; do not keep its buffers.
     ms.Deallocate();
 
-    LOG(Message) << "Detail (us): read " << tRead << ", step 1 " << loopTimings[0]
+    // h5 read per rank: max is what every rank waits on, sum the total work.
+    double readMax = ioTimings.read, readSum = ioTimings.read;
+    grid->GlobalMax(readMax);
+    grid->GlobalSum(readSum);
+    LOG(Message) << "MF read: " << ioTimings.files << " files, "
+                 << sizeString(ioTimings.bytes) << "; h5 read max " << readMax
+                 << " us (" << ioTimings.bytes/readMax*1e-3 << " GB/s), sum " << readSum
+                 << " us; bcast " << ioTimings.bcast << " us; cast "
+                 << ioTimings.cast << " us" << std::endl;
+    LOG(Message) << "Detail (us): step 1 " << loopTimings[0]
                  << ", step 2 " << loopTimings[1] << ", sites " << closeTimings[0]
                  << ", sum " << closeTimings[1] << ", reduce " << ringTimings[0]
                  << ", gather " << ringTimings[1] << ", d2h " << ringTimings[2] << std::endl;

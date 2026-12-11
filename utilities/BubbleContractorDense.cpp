@@ -308,6 +308,7 @@ int main(int argc, char* argv[])
                     A2AMatrixIo<HADRONS_A2AM_IO_TYPE> a2aIo(sliceFilename(filename, tt),
                                                             p.dataset, 1, ni, nj);
 
+                    t = 0.;
                     a2aIo.loadSlice(buf, &t);
                     ni     = a2aIo.getNi();
                     nj     = a2aIo.getNj();
