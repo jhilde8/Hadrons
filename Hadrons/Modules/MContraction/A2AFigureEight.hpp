@@ -69,9 +69,12 @@ BEGIN_HADRONS_NAMESPACE
  *  rows = the W1 modes (left), columns = the expanded V of the loop's
  *  flavour (right). ionames1 lists one ioname per momentum p; ionames2
  *  lists either as many (p paired with p) or one (broadcast to every p).
- *  Every rank needs every t_K: the files of one t_K are read concurrently,
- *  one per reader rank spread over the nodes, and broadcast
- *  (loadSlicesDistributed).
+ *  The ranks sharing a time coordinate (a t-group) work only on the t_K
+ *  whose window t_K + [0, maxTsep] reaches one of their operator times,
+ *  and load those meson fields collectively among themselves: the files of
+ *  one t_K are read concurrently, one per reader rank spread over the
+ *  group's nodes, and broadcast within the group (loadSlicesDistributed).
+ *  t-groups therefore run independently until the final ring.
  *
  *  gammas1/gammas2 pair by position as in A2AFourQuarkContractionMT;
  *  GammaMU and GammaMUGamma5 sum their four components.
@@ -308,6 +311,25 @@ void TA2AFigureEight<FImpl>::execute(void)
     const A2AModeSumStep2 step2 = par().loopKernel ? A2AModeSumStep2::LoopKernel
                                                    : A2AModeSumStep2::LoopGemm;
 
+    // This rank's t-group (ranks sharing its time coordinate) and the t_K
+    // it works on: those whose window reaches a local operator time.
+    Coordinate tGroupProcs = grid->_processors;
+    tGroupProcs[nd - 1] = 1;
+    int                   tGroupIndex;
+    CartesianCommunicator tGroup(tGroupProcs, *grid, tGroupIndex);
+    std::vector<int>      groupTK;
+    for (int tK: translations_)
+    {
+        for (int t = 0; t < nt; ++t)
+        {
+            if (((tl0 + t - tK)%ntG + ntG)%ntG <= maxTsep)
+            {
+                groupTK.push_back(tK);
+                break;
+            }
+        }
+    }
+
     LOG(Message) << "K->pipi figure-8 contractions" << std::endl;
     LOG(Message) << "V: '" << par().v << "' W1: '" << par().w1 << "' W2: '"
                  << par().w2 << "'" << std::endl;
@@ -315,8 +337,8 @@ void TA2AFigureEight<FImpl>::execute(void)
                  << nLowS << std::endl;
     LOG(Message) << "Meson fields: '" << par().mes1 << "' (" << nmom1 << "), '"
                  << par().mes2 << "' (" << nmom2 << ")" << std::endl;
-    LOG(Message) << "t_K: " << translations_.size() << " times, tseps: "
-                 << par().tseps << std::endl;
+    LOG(Message) << "t_K: " << translations_.size() << " times (" << groupTK.size()
+                 << " in this t-group), tseps: " << par().tseps << std::endl;
     LOG(Message) << "maxRows = " << maxRows << ", maxBatches = " << maxBatches
                  << ", step 2 = " << (par().loopKernel ? "kernel" : "GEMM") << std::endl;
 
@@ -401,7 +423,7 @@ void TA2AFigureEight<FImpl>::execute(void)
         std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> io;
         addFiles(io, par().mes1, ionames1_, tK, cols1);
         addFiles(io, par().mes2, ionames2_, tK, cols2);
-        loadSlicesDistributed(mesAll, io, grid, &ioTimings);
+        loadSlicesDistributed(mesAll, io, &tGroup, &ioTimings);
         for (int p = 0; p < nmom1; ++p) mes1[p] = std::move(mesAll[p]);
         for (int p = 0; p < nmom2; ++p) mes2[p] = std::move(mesAll[nmom1 + p]);
     };
@@ -416,9 +438,10 @@ void TA2AFigureEight<FImpl>::execute(void)
     std::array<double, 2> closeTimings = {};
     std::array<double, 3> ringTimings  = {};
 
-    for (int tK: translations_)
+    // Collective within the t-group only: the groups do not wait on each
+    // other until CloseRing.
+    for (int tK: groupTK)
     {
-        // Collective: every rank takes part even if it skips this t_K.
         startTimer("Read meson fields");
         readMes(tK);
         stopTimer("Read meson fields");
@@ -428,7 +451,6 @@ void TA2AFigureEight<FImpl>::execute(void)
         {
             if (((tl0 + t - tK)%ntG + ntG)%ntG <= maxTsep) ops.push_back(t);
         }
-        if (ops.empty()) continue;
 
         startTimer("Load meson fields");
         loadMes(0, mes1, cols1);

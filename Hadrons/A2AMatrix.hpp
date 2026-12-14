@@ -1029,17 +1029,17 @@ struct A2AMatrixLoadTimings
     uint64_t files{0}, bytes{0};
 };
 
-// Reader rank of each of nFiles files: round-robin over the nodes of grid
-// (file f on node f % nNodes), then over the ranks within a node on later
-// passes, so the first nNodes files all land on different nodes.
-inline std::vector<int> A2AMatrixReaders(GridBase *grid, const unsigned int nFiles)
+// Reader rank (in comm) of each of nFiles files: round-robin over the nodes
+// of comm (file f on node f % nNodes), then over the ranks within a node on
+// later passes, so the first nNodes files all land on different nodes.
+inline std::vector<int> A2AMatrixReaders(CartesianCommunicator *comm, const unsigned int nFiles)
 {
-    const int             nRank = grid->ProcessorCount();
-    const int             me    = grid->ThisRank();
+    const int             nRank = comm->ProcessorCount();
+    const int             me    = comm->ThisRank();
     std::vector<uint64_t> node(nRank, 0);
 
     node[me] = GlobalSharedMemory::WorldNode;
-    grid->GlobalSumVector(node.data(), nRank);
+    comm->GlobalSumVector(node.data(), nRank);
 
     std::map<uint64_t, std::vector<int>> ranksOf;
     for (int r = 0; r < nRank; ++r) ranksOf[node[r]].push_back(r);
@@ -1056,21 +1056,22 @@ inline std::vector<int> A2AMatrixReaders(GridBase *grid, const unsigned int nFil
     return reader;
 }
 
-// Every file of io (one timeslice each) on every rank of grid, as out[f]
-// in OutT. Each file is read by one rank (A2AMatrixReaders), so the opens
-// and reads overlap; every rank then receives each file by a broadcast
-// from its reader and casts it on arrival, so only the readers' own files
-// are ever held in the file type T.
+// Every file of io (one timeslice each) on every rank of comm, as out[f]
+// in OutT. Collective over comm only: a grid, or a sub-communicator such
+// as the ranks sharing a time coordinate. Each file is read by one rank
+// (A2AMatrixReaders), so the opens and reads overlap; every rank then
+// receives each file by a broadcast from its reader and casts it on
+// arrival, so only the readers' own files are ever held in the file type T.
 template <typename T, typename OutT>
 void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
                            std::vector<A2AMatrixIo<T>> &io,
-                           GridBase *grid,
+                           CartesianCommunicator *comm,
                            A2AMatrixLoadTimings *timings = nullptr)
 {
     const double              t0     = usecond();
     const unsigned int        nFiles = io.size();
-    const std::vector<int>    reader = A2AMatrixReaders(grid, nFiles);
-    const int                 me     = grid->ThisRank();
+    const std::vector<int>    reader = A2AMatrixReaders(comm, nFiles);
+    const int                 me     = comm->ThisRank();
     std::vector<A2AMatrix<T>> own(nFiles);
     A2AMatrix<T>              buf;
     double                    t;
@@ -1097,9 +1098,9 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
             dim[0] = m.rows();
             dim[1] = m.cols();
         }
-        grid->Broadcast(reader[f], dim, sizeof(dim));
+        comm->Broadcast(reader[f], dim, sizeof(dim));
         if (!mine) m.resize(dim[0], dim[1]);
-        grid->Broadcast(reader[f], m.data(), sizeof(T)*m.size());
+        comm->Broadcast(reader[f], m.data(), sizeof(T)*m.size());
         if (timings) timings->bcast += usecond() - t;
 
         t = usecond();
