@@ -73,8 +73,10 @@ BEGIN_HADRONS_NAMESPACE
  *  whose window t_K + [0, maxTsep] reaches one of their operator times,
  *  and load those meson fields collectively among themselves: the files of
  *  one t_K are read concurrently, one per reader rank spread over the
- *  group's nodes, and broadcast within the group (loadSlicesDistributed).
- *  t-groups therefore run independently until the final ring.
+ *  group's nodes, cut by the reader to the columns the group can use (the
+ *  low modes and the high modes at its local operator times) and broadcast
+ *  within the group (loadSlicesDistributed). t-groups therefore run
+ *  independently until the final ring.
  *
  *  gammas1/gammas2 pair by position as in A2AFourQuarkContractionMT;
  *  GammaMU and GammaMUGamma5 sum their four components.
@@ -299,6 +301,11 @@ void TA2AFigureEight<FImpl>::execute(void)
     }
     const int cols1 = nV;
     const int cols2 = nLowS + nHigh*ntG;
+    // A t-group receives only the meson-field columns it can cut: the low
+    // modes and the high modes at its local operator times, compacted as
+    // [low | (hit, local t, sc)].
+    const int cols1L = nLow  + nHigh*nt;
+    const int cols2L = nLowS + nHigh*nt;
 
     const int nmom1      = ionames1_.size();
     const int nmom2      = ionames2_.size();
@@ -355,7 +362,7 @@ void TA2AFigureEight<FImpl>::execute(void)
     sz.nMF        = 2;
     sz.nPi        = maxBatches;
     sz.maxMFRows  = nW1;
-    sz.maxMFCols  = std::max(cols1, cols2);
+    sz.maxMFCols  = std::max(cols1L, cols2L);
 
     startTimer("Allocate");
     ms.Allocate(grid, sz);
@@ -389,16 +396,31 @@ void TA2AFigureEight<FImpl>::execute(void)
         }
     }
 
-    // Meson-field columns at global operator time T: low, then the high
-    // block at T.
-    auto colsAt = [nsc, nHit, ntG](const int nLowW, const int T)
+    // File columns this t-group loads, in the compacted order.
+    auto groupCols = [nsc, nHit, nt, ntG, tl0](const int nLowW)
+    {
+        std::vector<unsigned int> cols(nLowW);
+        std::iota(cols.begin(), cols.end(), 0);
+        for (int h = 0; h < nHit; ++h)
+        for (int t = 0; t < nt; ++t)
+        for (int sc = 0; sc < nsc; ++sc)
+        {
+            cols.push_back(nLowW + (h*ntG + tl0 + t)*nsc + sc);
+        }
+        return cols;
+    };
+    const std::vector<unsigned int> load1 = groupCols(nLow), load2 = groupCols(nLowS);
+
+    // Columns of the compacted meson field at local operator time t: low,
+    // then the high block at t.
+    auto colsAt = [nsc, nHit, nt](const int nLowW, const int t)
     {
         std::vector<int> cols(nLowW);
         std::iota(cols.begin(), cols.end(), 0);
         for (int h = 0; h < nHit; ++h)
         for (int sc = 0; sc < nsc; ++sc)
         {
-            cols.push_back(nLowW + (h*ntG + T)*nsc + sc);
+            cols.push_back(nLowW + (h*nt + t)*nsc + sc);
         }
         return cols;
     };
@@ -406,8 +428,9 @@ void TA2AFigureEight<FImpl>::execute(void)
     A2AMatrixLoadTimings             ioTimings;
     std::vector<A2AMatrix<ComplexD>> mes1(nmom1), mes2(nmom2), mesAll;
     auto addFiles = [&](std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> &io,
+                        std::vector<std::vector<unsigned int>> &cut,
                         const std::string &stem, const std::vector<std::string> &ionames,
-                        const int tK, const int cols)
+                        const int tK, const int cols, const std::vector<unsigned int> &load)
     {
         for (auto &ioname: ionames)
         {
@@ -415,15 +438,18 @@ void TA2AFigureEight<FImpl>::execute(void)
             ss << stem << "." << vm().getTrajectory() << "/" << ioname
                << ".t" << std::setfill('0') << std::setw(4) << tK << ".h5";
             io.emplace_back(ss.str(), ioname, 1, nW1, cols);
+            cut.push_back(load);
         }
     };
-    // Both meson fields of one t_K in a single distributed load.
+    // Both meson fields of one t_K in a single distributed load, cut to
+    // this t-group's columns by the readers.
     auto readMes = [&](const int tK)
     {
         std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> io;
-        addFiles(io, par().mes1, ionames1_, tK, cols1);
-        addFiles(io, par().mes2, ionames2_, tK, cols2);
-        loadSlicesDistributed(mesAll, io, &tGroup, &ioTimings);
+        std::vector<std::vector<unsigned int>>         cut;
+        addFiles(io, cut, par().mes1, ionames1_, tK, cols1, load1);
+        addFiles(io, cut, par().mes2, ionames2_, tK, cols2, load2);
+        loadSlicesDistributed(mesAll, io, &tGroup, cut, &ioTimings);
         for (int p = 0; p < nmom1; ++p) mes1[p] = std::move(mesAll[p]);
         for (int p = 0; p < nmom2; ++p) mes2[p] = std::move(mesAll[nmom1 + p]);
     };
@@ -453,8 +479,8 @@ void TA2AFigureEight<FImpl>::execute(void)
         }
 
         startTimer("Load meson fields");
-        loadMes(0, mes1, cols1);
-        loadMes(1, mes2, cols2);
+        loadMes(0, mes1, cols1L);
+        loadMes(1, mes2, cols2L);
         stopTimer("Load meson fields");
 
         startTimer("Pack vectors");
@@ -476,8 +502,8 @@ void TA2AFigureEight<FImpl>::execute(void)
             for (int j = 0; j < nb; ++j)
             {
                 int t = ops[c0 + j];
-                cols1T[j] = colsAt(nLow, tl0 + t);
-                cols2T[j] = colsAt(nLowS, tl0 + t);
+                cols1T[j] = colsAt(nLow, t);
+                cols2T[j] = colsAt(nLowS, t);
                 b1[j] = {t, 0, 0, j, &loop1[0] + (size_t)j*site*nmom1};
                 b2[j] = {t, 0, 1, j, &loop2[0] + (size_t)j*site*nmom2};
             }
@@ -525,9 +551,10 @@ void TA2AFigureEight<FImpl>::execute(void)
     grid->GlobalMax(readMax);
     grid->GlobalSum(readSum);
     LOG(Message) << "MF read: " << ioTimings.files << " files, "
-                 << sizeString(ioTimings.bytes) << "; h5 read max " << readMax
-                 << " us (" << ioTimings.bytes/readMax*1e-3 << " GB/s), sum " << readSum
-                 << " us; boss: read " << ioTimings.read << " us, setup " << ioTimings.setup
+                 << sizeString(ioTimings.fileBytes) << " on disk, "
+                 << sizeString(ioTimings.bytes) << " received; h5 read max " << readMax
+                 << " us, sum " << readSum << " us; boss: read " << ioTimings.read
+                 << " us, cut " << ioTimings.cut << " us, setup " << ioTimings.setup
                  << " us, bcast " << ioTimings.bcast << " us, cast " << ioTimings.cast
                  << " us, total " << ioTimings.total << " us" << std::endl;
     LOG(Message) << "Detail (us): step 1 " << loopTimings[0]

@@ -1020,13 +1020,15 @@ void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::s
  *          Distributed load of single-timeslice (timeSliceIO) matrices       *
  ******************************************************************************/
 // Totals over calls of loadSlicesDistributed, in microseconds and bytes.
-// read is this rank's own HDF5 time (zero on ranks that read nothing);
-// setup (reader table), bcast, cast and total (the whole call) are wall
-// time on this rank. files and bytes count every file of every call once.
+// read and cut (to the requested columns) are this rank's own reader time,
+// zero on ranks that read nothing; setup (reader table), bcast, cast and
+// total (the whole call) are wall time on this rank. files counts every
+// file of every call once, fileBytes their size on disk and bytes what
+// this rank received (after the cut).
 struct A2AMatrixLoadTimings
 {
-    double   setup{0.}, read{0.}, bcast{0.}, cast{0.}, total{0.};
-    uint64_t files{0}, bytes{0};
+    double   setup{0.}, read{0.}, cut{0.}, bcast{0.}, cast{0.}, total{0.};
+    uint64_t files{0}, fileBytes{0}, bytes{0};
 };
 
 // Reader rank (in comm) of each of nFiles files: round-robin over the nodes
@@ -1062,10 +1064,16 @@ inline std::vector<int> A2AMatrixReaders(CartesianCommunicator *comm, const unsi
 // (A2AMatrixReaders), so the opens and reads overlap; every rank then
 // receives each file by a broadcast from its reader and casts it on
 // arrival, so only the readers' own files are ever held in the file type T.
+//
+// cols, if not empty, holds one column list per file (an empty list keeps
+// every column): the reader cuts its file to those columns, in that order,
+// before the broadcast, so out[f] is ni x cols[f].size() and only the cut
+// is sent.
 template <typename T, typename OutT>
 void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
                            std::vector<A2AMatrixIo<T>> &io,
                            CartesianCommunicator *comm,
+                           const std::vector<std::vector<unsigned int>> &cols = {},
                            A2AMatrixLoadTimings *timings = nullptr)
 {
     const double              t0     = usecond();
@@ -1079,12 +1087,30 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
     out.resize(nFiles);
     if (timings) timings->setup += usecond() - t0;
 
+    GRID_ASSERT(cols.empty() || cols.size() == nFiles);
+
     t = usecond();
     for (unsigned int f = 0; f < nFiles; ++f)
     {
         if (reader[f] == me) io[f].readSlice(own[f]);
     }
     if (timings) timings->read += usecond() - t;
+
+    t = usecond();
+    for (unsigned int f = 0; f < nFiles; ++f)
+    {
+        if (reader[f] != me || cols.empty() || cols[f].empty()) continue;
+
+        const auto   &cf = cols[f];
+        A2AMatrix<T>  c(own[f].rows(), cf.size());
+        for (Eigen::Index i = 0; i < c.rows(); ++i)
+        for (size_t j = 0; j < cf.size(); ++j)
+        {
+            c(i, j) = own[f](i, cf[j]);
+        }
+        own[f] = std::move(c);
+    }
+    if (timings) timings->cut += usecond() - t;
 
     for (unsigned int f = 0; f < nFiles; ++f)
     {
@@ -1109,8 +1135,9 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
         if (timings)
         {
             timings->cast  += usecond() - t;
-            timings->files += 1;
-            timings->bytes += sizeof(T)*out[f].size();
+            timings->files     += 1;
+            timings->fileBytes += io[f].getSize();
+            timings->bytes     += sizeof(T)*out[f].size();
         }
     }
     if (timings) timings->total += usecond() - t0;
