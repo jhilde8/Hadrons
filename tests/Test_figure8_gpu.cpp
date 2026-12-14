@@ -31,21 +31,19 @@
  * regression setup above:
  *   --translations  t_K list or ranges, e.g. "0..127" (default --th)
  *   --tseps         e.g. "16 24 32" (default --dmax)
- *   --nmom N        the first N of the 27 momenta with components in
+ *   --nmom N        pion momenta: the first N of the 27 with components in
  *                   {-1, 0, 1}, ordered by p^2 with (0,0,0) first (default 1)
- *   --broadcast 1   kaon field at (0,0,0) only, broadcast to every pion p
- *                   (type 2 shape); 0 pairs p with p (default 0)
  *   --rightBlock N  A2AMesonField right block, which also sets the HDF5
  *                   chunk of the timeSliceIO files (default 16)
- * The (0,0,0), t_K = --th, tsep = --dmax slice is unchanged by all of them,
- * so a scaled run still diffs against the small regression's fq_B.
+ * The kaon is always at (0,0,0), paired with every pion p. The t_K = --th,
+ * tsep = --dmax slice of each pion p is unchanged by all of these, so a
+ * scaled run still diffs against the small regression's fq_B_<ioname>.
  *
- * Output: fq_out/fig8_Gamma5_0_0_0_t<dmax>.0.h5. Compare against fq_B from
- * a Test_figure8_compare run with the same --grid, --nlow, --nlows, --nhit,
- * --th, --dmax, --gammas:
- *   python3 PyXmlGen/tests/diff_figure8.py --ref-dir <masaaki>/fq_out \
- *       --dir fq_out --ref fq_B --fig8 fig8 --ioname Gamma5_0_0_0 \
- *       --tsep <dmax> --th <th> --dmin <dmin>
+ * Output: fq_out/fig8_<ioname>_t<tsep>.0.h5 per pion momentum. Compare
+ * against fq_B_<ioname> from a Test_figure8_compare run with the same
+ * --grid, --nlow, --nlows, --nhit, --th, --dmax, --gammas, --nmom:
+ *   python3 PyXmlGen/tests/diff_figure8.py <masaaki>/fq_out/fq_B_Gamma5_0_0_0.0.h5 \
+ *       fq_out/fig8_Gamma5_0_0_0_t<dmax>.0.h5 --th <th> --dmin <dmin>
  *
  * Usage:
  *   mpirun -n 8 ./Test_figure8_gpu --grid 8.8.8.16 --mpi 1.1.2.4 --seed "1 2 3 4" \
@@ -116,7 +114,6 @@ int main(int argc, char *argv[])
     int maxBatches      = optInt(argv, argv + argc, "--maxBatches", 2);
     int loopKernel      = optInt(argv, argv + argc, "--loopKernel", 0);
     int nmom            = optInt(argv, argv + argc, "--nmom",       1);
-    int broadcast       = optInt(argv, argv + argc, "--broadcast",  0);
     int rightBlock      = optInt(argv, argv + argc, "--rightBlock", 16);
     std::string gammas  = optStr(argv, argv + argc, "--gammas",
                                  "GammaMU GammaMUGamma5 Identity Gamma5");
@@ -162,8 +159,6 @@ int main(int argc, char *argv[])
         }
         return s;
     };
-    const int nmomK = broadcast ? 1 : nmom;
-
     MUtilities::RandomVectorsPar rv;
     rv.Ls = 1; rv.output = ""; rv.multiFile = false;
     rv.size = nLow  + nHit*nt*nsc; application.createModule<MUtilities::RandomFermions>("V_l", rv);
@@ -171,7 +166,8 @@ int main(int argc, char *argv[])
     rv.size = nLowS + nHit*nt*nsc; application.createModule<MUtilities::RandomFermions>("V_s", rv);
     rv.size = nLowS + nHit*nsc;    application.createModule<MUtilities::RandomFermions>("W_s", rv);
 
-    std::vector<LoopType> types = {{"pi", "V_l", nmom}, {"K", "V_s", nmomK}};
+    // The kaon takes the first momentum only, (0,0,0).
+    std::vector<LoopType> types = {{"pi", "V_l", nmom}, {"K", "V_s", 1}};
 
     for (auto &lt: types)
     {
@@ -194,7 +190,7 @@ int main(int argc, char *argv[])
     f8.mes1         = "mf_pi";
     f8.mes2         = "mf_K";
     f8.ionames1     = ionames(nmom);
-    f8.ionames2     = ionames(nmomK);
+    f8.ionames2     = ionames(1);
     f8.translations = trans;
     f8.tseps        = tseps;
     f8.gammas1      = gammas;
