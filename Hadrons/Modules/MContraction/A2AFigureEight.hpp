@@ -505,8 +505,9 @@ void TA2AFigureEight<FImpl>::execute(void)
     LOG(Message) << "MF read: " << ioTimings.files << " files, "
                  << sizeString(ioTimings.bytes) << "; h5 read max " << readMax
                  << " us (" << ioTimings.bytes/readMax*1e-3 << " GB/s), sum " << readSum
-                 << " us; bcast " << ioTimings.bcast << " us; cast "
-                 << ioTimings.cast << " us" << std::endl;
+                 << " us; boss: read " << ioTimings.read << " us, setup " << ioTimings.setup
+                 << " us, bcast " << ioTimings.bcast << " us, cast " << ioTimings.cast
+                 << " us, total " << ioTimings.total << " us" << std::endl;
     LOG(Message) << "Detail (us): step 1 " << loopTimings[0]
                  << ", step 2 " << loopTimings[1] << ", sites " << closeTimings[0]
                  << ", sum " << closeTimings[1] << ", reduce " << ringTimings[0]

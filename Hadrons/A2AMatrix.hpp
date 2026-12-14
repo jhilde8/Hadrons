@@ -949,10 +949,13 @@ void A2AMatrixIo<T>::readSlice(A2AMatrix<T> &m, std::string datasetName)
         datasetName = HADRONS_A2AM_NAME;
     }
 
-    Hdf5Reader reader(filename_);
-    push(reader, dataname_);
-    auto &group = reader.getGroup();
-    H5NS::DataSet   dataset   = group.openDataSet(datasetName);
+    // Core driver: the whole (one-timeslice) file is read into memory in
+    // large sequential reads at open and its chunks are decoded from there,
+    // not fetched from Lustre one chunk at a time.
+    H5NS::FileAccPropList fapl;
+    fapl.setCore(64*1024*1024, false);
+    H5NS::H5File    file(filename_, H5F_ACC_RDONLY, H5NS::FileCreatPropList::DEFAULT, fapl);
+    H5NS::DataSet   dataset   = file.openGroup(dataname_).openDataSet(datasetName);
     H5NS::CompType  datatype  = dataset.getCompType();
     H5NS::DataSpace dataspace = dataset.getSpace();
     hdim.resize(dataspace.getSimpleExtentNdims());
@@ -1018,11 +1021,11 @@ void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::s
  ******************************************************************************/
 // Totals over calls of loadSlicesDistributed, in microseconds and bytes.
 // read is this rank's own HDF5 time (zero on ranks that read nothing);
-// bcast and cast are wall time, the same on every rank. files and bytes
-// count every file of every call once.
+// setup (reader table), bcast, cast and total (the whole call) are wall
+// time on this rank. files and bytes count every file of every call once.
 struct A2AMatrixLoadTimings
 {
-    double   read{0.}, bcast{0.}, cast{0.};
+    double   setup{0.}, read{0.}, bcast{0.}, cast{0.}, total{0.};
     uint64_t files{0}, bytes{0};
 };
 
@@ -1064,6 +1067,7 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
                            GridBase *grid,
                            A2AMatrixLoadTimings *timings = nullptr)
 {
+    const double              t0     = usecond();
     const unsigned int        nFiles = io.size();
     const std::vector<int>    reader = A2AMatrixReaders(grid, nFiles);
     const int                 me     = grid->ThisRank();
@@ -1072,6 +1076,7 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
     double                    t;
 
     out.resize(nFiles);
+    if (timings) timings->setup += usecond() - t0;
 
     t = usecond();
     for (unsigned int f = 0; f < nFiles; ++f)
@@ -1107,6 +1112,7 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
             timings->bytes += sizeof(T)*out[f].size();
         }
     }
+    if (timings) timings->total += usecond() - t0;
 }
 
 /******************************************************************************
