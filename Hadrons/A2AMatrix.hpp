@@ -145,6 +145,63 @@ private:
 };
 
 /******************************************************************************
+ *             Meson-field timeslices distributed over the ranks              *
+ ******************************************************************************/
+// One copy of the meson fields names[n] at every global time, slice (n, t)
+// held by exactly one rank of grid. The default owner of (n, t) is a rank of
+// the t-group (the ranks sharing a time coordinate) whose local extent holds
+// t, the group's lt*nName slices spread over its nodes (A2AMatrixReaders);
+// an explicit owner table replaces this rule. All slices have the same
+// ni x nj, set by load or resize.
+struct A2AMatrixLoadTimings;
+
+template <typename T>
+class A2ADistributedMatrix
+{
+public:
+    // A cut one rank wants: all rows of slice (n, t), columns cols in order.
+    struct Request
+    {
+        unsigned int              n, t;
+        std::vector<unsigned int> cols;
+    };
+public:
+    // constructor
+    A2ADistributedMatrix(GridBase *grid, const std::vector<std::string> &names,
+                         const std::vector<int> &owner = {});
+    // destructor
+    ~A2ADistributedMatrix(void) = default;
+    // access
+    unsigned int                    getNName(void) const;
+    const std::vector<std::string> &getNames(void) const;
+    unsigned int                    getNt(void) const;
+    unsigned int                    getNi(void) const;
+    unsigned int                    getNj(void) const;
+    int                 owner(const unsigned int n, const unsigned int t) const;
+    bool                isLocal(const unsigned int n, const unsigned int t) const;
+    A2AMatrix<T> &      operator()(const unsigned int n, const unsigned int t);
+    const A2AMatrix<T> &operator()(const unsigned int n, const unsigned int t) const;
+    // Sets ni x nj and sizes every local slice to it.
+    void resize(const unsigned int ni, const unsigned int nj);
+    // Owners read their slices from io[n*nt + t] (A2AMatrixIo::readSlice)
+    // and cast them to T; sets ni x nj, which must agree over all slices.
+    template <typename TIo>
+    void load(std::vector<A2AMatrixIo<TIo>> &io, A2AMatrixLoadTimings *timings = nullptr);
+    // Collective over grid: out[k] is the cut want[k], ni x want[k].cols.
+    // The requests reach the owners first, so no rank needs to know who
+    // wants its slices; owners cut and reply with AllToAllV.
+    void fetch(std::vector<A2AMatrix<T>> &out, const std::vector<Request> &want) const;
+private:
+    unsigned int index(const unsigned int n, const unsigned int t) const;
+private:
+    GridBase                  *grid_;
+    std::vector<std::string>  names_;
+    unsigned int              nName_, nt_, ni_{0}, nj_{0};
+    std::vector<int>          owner_;
+    std::vector<A2AMatrix<T>> slice_;
+};
+
+/******************************************************************************
  *                  Wrapper for A2A matrix block computation                  *
  ******************************************************************************/
 template <typename T, typename Field, typename MetadataType, typename TIo = T>
@@ -1058,6 +1115,21 @@ inline std::vector<int> A2AMatrixReaders(CartesianCommunicator *comm, const unsi
     return reader;
 }
 
+// out (row-major, m.rows() x cols.size()) = the columns cols of m, in order.
+template <typename T>
+void A2AMatrixCutColumns(T *out, const A2AMatrix<T> &m, const std::vector<unsigned int> &cols)
+{
+    const size_t nc = cols.size();
+
+    thread_for(i, m.rows(),
+    {
+        for (size_t j = 0; j < nc; ++j)
+        {
+            out[i*nc + j] = m(i, cols[j]);
+        }
+    });
+}
+
 // Every file of io (one timeslice each) on every rank of comm, as out[f]
 // in OutT. Collective over comm only: a grid, or a sub-communicator such
 // as the ranks sharing a time coordinate. Each file is read by one rank
@@ -1101,13 +1173,9 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
     {
         if (reader[f] != me || cols.empty() || cols[f].empty()) continue;
 
-        const auto   &cf = cols[f];
-        A2AMatrix<T>  c(own[f].rows(), cf.size());
-        for (Eigen::Index i = 0; i < c.rows(); ++i)
-        for (size_t j = 0; j < cf.size(); ++j)
-        {
-            c(i, j) = own[f](i, cf[j]);
-        }
+        A2AMatrix<T> c(own[f].rows(), cols[f].size());
+
+        A2AMatrixCutColumns(c.data(), own[f], cols[f]);
         own[f] = std::move(c);
     }
     if (timings) timings->cut += usecond() - t;
@@ -1141,6 +1209,263 @@ void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
         }
     }
     if (timings) timings->total += usecond() - t0;
+}
+
+/******************************************************************************
+ *                A2ADistributedMatrix template implementation                *
+ ******************************************************************************/
+// constructor /////////////////////////////////////////////////////////////////
+template <typename T>
+A2ADistributedMatrix<T>::A2ADistributedMatrix(GridBase *grid,
+                                              const std::vector<std::string> &names,
+                                              const std::vector<int> &owner)
+: grid_(grid), names_(names), nName_(names.size())
+, nt_(grid->GlobalDimensions()[grid->Nd() - 1]), owner_(owner), slice_(nName_*nt_)
+{
+    if (owner_.empty())
+    {
+        const int  nd  = grid_->Nd();
+        const int  lt  = grid_->LocalDimensions()[nd - 1];
+        const int  tl0 = grid_->LocalStarts()[nd - 1];
+        Coordinate procs = grid_->_processors;
+        int        tGroupIndex;
+
+        procs[nd - 1] = 1;
+
+        CartesianCommunicator tGroup(procs, *grid_, tGroupIndex);
+        const std::vector<int> reader = A2AMatrixReaders(&tGroup, lt*nName_);
+        std::vector<uint64_t>  gridRank(tGroup.ProcessorCount(), 0);
+        std::vector<uint64_t>  table(nName_*nt_, 0);
+
+        // Group ranks -> grid ranks, then one rank per group fills its times.
+        gridRank[tGroup.ThisRank()] = grid_->ThisRank();
+        tGroup.GlobalSumVector(gridRank.data(), gridRank.size());
+        if (tGroup.ThisRank() == 0)
+        {
+            for (int tl = 0; tl < lt; ++tl)
+            for (unsigned int n = 0; n < nName_; ++n)
+            {
+                table[index(n, tl0 + tl)] = gridRank[reader[tl*nName_ + n]];
+            }
+        }
+        grid_->GlobalSumVector(table.data(), table.size());
+        owner_.assign(table.begin(), table.end());
+    }
+    GRID_ASSERT(owner_.size() == nName_*nt_);
+}
+
+// access //////////////////////////////////////////////////////////////////////
+template <typename T>
+unsigned int A2ADistributedMatrix<T>::getNName(void) const
+{
+    return nName_;
+}
+
+template <typename T>
+const std::vector<std::string> & A2ADistributedMatrix<T>::getNames(void) const
+{
+    return names_;
+}
+
+template <typename T>
+unsigned int A2ADistributedMatrix<T>::getNt(void) const
+{
+    return nt_;
+}
+
+template <typename T>
+unsigned int A2ADistributedMatrix<T>::getNi(void) const
+{
+    return ni_;
+}
+
+template <typename T>
+unsigned int A2ADistributedMatrix<T>::getNj(void) const
+{
+    return nj_;
+}
+
+template <typename T>
+unsigned int A2ADistributedMatrix<T>::index(const unsigned int n, const unsigned int t) const
+{
+    return n*nt_ + t;
+}
+
+template <typename T>
+int A2ADistributedMatrix<T>::owner(const unsigned int n, const unsigned int t) const
+{
+    return owner_[index(n, t)];
+}
+
+template <typename T>
+bool A2ADistributedMatrix<T>::isLocal(const unsigned int n, const unsigned int t) const
+{
+    return (owner(n, t) == grid_->ThisRank());
+}
+
+template <typename T>
+A2AMatrix<T> & A2ADistributedMatrix<T>::operator()(const unsigned int n, const unsigned int t)
+{
+    GRID_ASSERT(isLocal(n, t));
+
+    return slice_[index(n, t)];
+}
+
+template <typename T>
+const A2AMatrix<T> & A2ADistributedMatrix<T>::operator()(const unsigned int n,
+                                                          const unsigned int t) const
+{
+    GRID_ASSERT(isLocal(n, t));
+
+    return slice_[index(n, t)];
+}
+
+template <typename T>
+void A2ADistributedMatrix<T>::resize(const unsigned int ni, const unsigned int nj)
+{
+    ni_ = ni;
+    nj_ = nj;
+    for (unsigned int i = 0; i < slice_.size(); ++i)
+    {
+        if (owner_[i] == grid_->ThisRank()) slice_[i].resize(ni_, nj_);
+    }
+}
+
+// I/O /////////////////////////////////////////////////////////////////////////
+template <typename T>
+template <typename TIo>
+void A2ADistributedMatrix<T>::load(std::vector<A2AMatrixIo<TIo>> &io,
+                                   A2AMatrixLoadTimings *timings)
+{
+    const double   t0 = usecond();
+    A2AMatrix<TIo> buf;
+    RealD          dim[2] = {0., 0.};
+    double         t;
+
+    GRID_ASSERT(io.size() == nName_*nt_);
+    for (unsigned int n = 0; n < nName_; ++n)
+    for (unsigned int s = 0; s < nt_; ++s)
+    {
+        if (!isLocal(n, s)) continue;
+
+        const unsigned int i = index(n, s);
+
+        t = usecond();
+        io[i].readSlice(buf);
+        if (timings) timings->read += usecond() - t;
+        t = usecond();
+        slice_[i] = buf.template cast<T>();
+        if (timings)
+        {
+            timings->cast      += usecond() - t;
+            timings->files     += 1;
+            timings->fileBytes += io[i].getSize();
+            timings->bytes     += sizeof(T)*slice_[i].size();
+        }
+        dim[0] = slice_[i].rows();
+        dim[1] = slice_[i].cols();
+    }
+
+    // Every slice must have the dimensions agreed over the grid.
+    RealD ni = dim[0], nj = dim[1];
+
+    grid_->GlobalMax(ni);
+    grid_->GlobalMax(nj);
+    GRID_ASSERT((ni_ == 0) or (ni_ == ni));
+    GRID_ASSERT((nj_ == 0) or (nj_ == nj));
+    ni_ = ni;
+    nj_ = nj;
+    for (unsigned int i = 0; i < slice_.size(); ++i)
+    {
+        if (owner_[i] != grid_->ThisRank()) continue;
+
+        GRID_ASSERT((slice_[i].rows() == ni_) and (slice_[i].cols() == nj_));
+    }
+    if (timings) timings->total += usecond() - t0;
+}
+
+// Two exchanges: the request lists (n, t, ncol, cols...) as uint32 words,
+// then the cuts as T words, each owner replying in the order it was asked.
+template <typename T>
+void A2ADistributedMatrix<T>::fetch(std::vector<A2AMatrix<T>> &out,
+                                    const std::vector<Request> &want) const
+{
+    const int                     nRank = grid_->ProcessorCount();
+    std::vector<std::vector<int>> byOwner(nRank);
+    std::vector<int>              reqCount(nRank, 0), reqDispl(nRank, 0);
+    std::vector<int>              askCount(nRank, 0), askDispl(nRank, 0);
+    std::vector<int>              sendCount(nRank, 0), sendDispl(nRank, 0);
+    std::vector<int>              recvCount(nRank, 0), recvDispl(nRank, 0);
+    std::vector<uint32_t>         req, ask;
+    std::vector<T>                send, recv;
+    size_t                        size;
+
+    GRID_ASSERT(ni_ > 0);
+    for (unsigned int k = 0; k < want.size(); ++k)
+    {
+        byOwner[owner(want[k].n, want[k].t)].push_back(k);
+    }
+
+    // requests, grouped by owner
+    for (int r = 0; r < nRank; ++r)
+    {
+        reqDispl[r] = req.size();
+        size        = 0;
+        for (int k: byOwner[r])
+        {
+            req.push_back(want[k].n);
+            req.push_back(want[k].t);
+            req.push_back(want[k].cols.size());
+            req.insert(req.end(), want[k].cols.begin(), want[k].cols.end());
+            size += ni_*want[k].cols.size();
+        }
+        reqCount[r] = req.size() - reqDispl[r];
+        recvDispl[r] = (r == 0) ? 0 : recvDispl[r - 1] + recvCount[r - 1];
+        GRID_ASSERT(size <= (size_t)std::numeric_limits<int>::max());
+        recvCount[r] = size;
+    }
+    grid_->AllToAll(reqCount.data(), askCount.data(), 1, sizeof(int));
+    for (int r = 1; r < nRank; ++r)
+    {
+        askDispl[r] = askDispl[r - 1] + askCount[r - 1];
+    }
+    ask.resize(askDispl[nRank - 1] + askCount[nRank - 1]);
+    grid_->AllToAllV(req.data(), reqCount, reqDispl, ask.data(), askCount, askDispl,
+                     sizeof(uint32_t));
+
+    // cuts of the local slices, in the order asked
+    for (int r = 0; r < nRank; ++r)
+    {
+        sendDispl[r] = send.size();
+        for (int p = askDispl[r]; p < askDispl[r] + askCount[r]; p += 3 + ask[p + 2])
+        {
+            const std::vector<unsigned int> cols(ask.begin() + p + 3,
+                                                 ask.begin() + p + 3 + ask[p + 2]);
+
+            size = send.size();
+            send.resize(size + ni_*cols.size());
+            A2AMatrixCutColumns(send.data() + size, (*this)(ask[p], ask[p + 1]), cols);
+        }
+        GRID_ASSERT(send.size() <= (size_t)std::numeric_limits<int>::max());
+        sendCount[r] = send.size() - sendDispl[r];
+    }
+    recv.resize(recvDispl[nRank - 1] + recvCount[nRank - 1]);
+    grid_->AllToAllV(send.data(), sendCount, sendDispl, recv.data(), recvCount, recvDispl,
+                     sizeof(T));
+
+    // unpack, in the order asked
+    out.resize(want.size());
+    for (int r = 0; r < nRank; ++r)
+    {
+        size = recvDispl[r];
+        for (int k: byOwner[r])
+        {
+            const unsigned int nc = want[k].cols.size();
+
+            out[k] = Eigen::Map<const A2AMatrix<T>>(recv.data() + size, ni_, nc);
+            size  += ni_*nc;
+        }
+    }
 }
 
 /******************************************************************************

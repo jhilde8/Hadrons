@@ -1,5 +1,5 @@
 /*
- * A2APixPi.cpp, part of Hadrons (https://github.com/aportelli/Hadrons)
+ * A2AMesonFieldProductJH.cpp, part of Hadrons (https://github.com/aportelli/Hadrons)
  */
 #include "A2ADenseContract.hpp"
 
@@ -7,7 +7,7 @@ using namespace Grid;
 using namespace Hadrons;
 using namespace A2ADense;
 
-namespace A2APixPi
+namespace A2AMesonFieldProductJH
 {
     class GlobalPar: Serializable
     {
@@ -30,22 +30,22 @@ namespace A2APixPi
     };
 }
 
-struct A2APixPiPar
+struct A2AMesonFieldProductJHPar
 {
-    A2APixPi::GlobalPar               global;
-    std::vector<MatrixPar>            a2aMatrix;
-    std::vector<A2APixPi::ProductPar> product;
+    A2AMesonFieldProductJH::GlobalPar               global;
+    std::vector<MatrixPar>                          a2aMatrix;
+    std::vector<A2AMesonFieldProductJH::ProductPar> product;
 };
 
 struct ProductPlan
 {
-    A2APixPi::ProductPar par;
-    const Field          *left, *right;
-    Connection           connection;
-    ProductMetadata      metadata;
+    A2AMesonFieldProductJH::ProductPar par;
+    const Field                        *left, *right;
+    Connection                         connection;
+    ProductMetadata                    metadata;
 };
 
-std::map<std::string, Field> loadInputs(const A2APixPiPar &par, const unsigned int traj)
+std::map<std::string, Field> loadInputs(const A2AMesonFieldProductJHPar &par, const unsigned int traj)
 {
     std::map<std::string, MatrixPar> byName;
     std::map<std::string, Field>     fields;
@@ -93,7 +93,7 @@ std::map<std::string, Field> loadInputs(const A2APixPiPar &par, const unsigned i
     return fields;
 }
 
-ProductPlan makePlan(const A2APixPi::ProductPar &p, const std::map<std::string, Field> &fields,
+ProductPlan makePlan(const A2AMesonFieldProductJH::ProductPar &p, const std::map<std::string, Field> &fields,
                      const unsigned int nt, const unsigned int traj)
 {
     ProductPlan plan;
@@ -172,13 +172,13 @@ int main(int argc, char *argv[])
     H5NS::Exception::dontPrint();
     try
     {
-        A2APixPiPar par;
+        A2AMesonFieldProductJHPar par;
         XmlReader   reader(argv[1]);
 
         read(reader, "global",    par.global);
         read(reader, "a2aMatrix", par.a2aMatrix);
         read(reader, "product",   par.product);
-        std::cout << "A2APixPi: " << Eigen::nbThreads() << " thread(s)" << std::endl;
+        std::cout << "A2AMesonFieldProductJH: " << Eigen::nbThreads() << " thread(s)" << std::endl;
 
         const auto &range = par.global.trajCounter;
 
@@ -206,7 +206,7 @@ int main(int argc, char *argv[])
     }
     catch (const std::exception &e)
     {
-        std::cerr << "A2APixPi: " << e.what() << std::endl;
+        std::cerr << "A2AMesonFieldProductJH: " << e.what() << std::endl;
 
         return EXIT_FAILURE;
     }

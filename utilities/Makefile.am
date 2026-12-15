@@ -22,7 +22,7 @@ EXTRA_PROGRAMS = \
   A2AMesonFieldSelectHits    \
   A2AMesonFieldCast          \
   FlexibleContractor         \
-  A2APixPi                   \
+  A2AMesonFieldProductJH     \
   FlexibleContractorDense    \
   BubbleContractorDense      \
   K2pipiContractorDense      \
@@ -72,8 +72,8 @@ BubbleContractor_LDADD   = -lHadrons -lGrid
 A2AMesonFieldSelectHits_SOURCES = A2AMesonFieldSelectHits.cpp
 A2AMesonFieldSelectHits_LDADD   = -lHadrons -lGrid
 
-A2APixPi_SOURCES = A2APixPi.cpp A2ADenseContract.hpp
-A2APixPi_LDADD   = -lHadrons -lGrid
+A2AMesonFieldProductJH_SOURCES = A2AMesonFieldProductJH.cpp A2ADenseContract.hpp
+A2AMesonFieldProductJH_LDADD   = -lHadrons -lGrid
 
 FlexibleContractorDense_SOURCES = FlexibleContractorDense.cpp A2ADenseContract.hpp
 FlexibleContractorDense_LDADD   = -lHadrons -lGrid
