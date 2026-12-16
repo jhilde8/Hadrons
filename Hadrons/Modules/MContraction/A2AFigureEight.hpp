@@ -31,7 +31,6 @@
 #include <Hadrons/ModuleFactory.hpp>
 #include <Hadrons/A2AMatrix.hpp>
 #include <Grid/algorithms/blas/A2AModeSum.h>
-#include <iomanip>
 #include <numeric>
 
 BEGIN_HADRONS_NAMESPACE
@@ -61,22 +60,21 @@ BEGIN_HADRONS_NAMESPACE
  *
  *  Inputs. v is the expanded V (nLow + nHit*nt*12), w1 and w2 the dense W
  *  sets (nLow + nHit*12, nLowS + nHit*12); nHit, nLow and nLowS are
- *  inferred from the three sizes. The meson fields are read per t_K from
- *  A2AMesonField's timeSliceIO files,
+ *  inferred from the three sizes. mes1 and mes2 are A2ADistributedMatrix
+ *  sets in memory (MIO::LoadDistributedA2AMesonField), rows = the W1 modes
+ *  (left), columns = the expanded V of the loop's flavour (right).
+ *  ionames1 names one field of mes1 per momentum p; ionames2 names either
+ *  as many fields of mes2 (p paired with p) or one (broadcast to every p).
  *
- *    <mes>.<traj>/<ioname>.tNNNN.h5
- *
- *  rows = the W1 modes (left), columns = the expanded V of the loop's
- *  flavour (right). ionames1 lists one ioname per momentum p; ionames2
- *  lists either as many (p paired with p) or one (broadcast to every p).
  *  The ranks sharing a time coordinate (a t-group) work only on the t_K
- *  whose window t_K + [0, maxTsep] reaches one of their operator times,
- *  and load those meson fields collectively among themselves: the files of
- *  one t_K are read concurrently, one per reader rank spread over the
- *  group's nodes, cut by the reader to the columns the group can use (the
- *  low modes and the high modes at its local operator times) and broadcast
- *  within the group (loadSlicesDistributed). t-groups therefore run
- *  independently until the final ring.
+ *  whose window t_K + [0, maxTsep] reaches one of their operator times.
+ *  For each, the group fetches from the sets the slices at t_K cut to the
+ *  columns it can use (the low modes and the high modes at its local
+ *  operator times), each cut fetched by one rank of the group and
+ *  broadcast within it. fetch is collective over the grid, so the groups
+ *  step together in rounds: round r fetches each group's r-th t_K, a group
+ *  with fewer asking for nothing. Every group has about as many t_K as the
+ *  others when all are translated, so none sits idle in a round.
  *
  *  gammas1/gammas2 pair by position as in A2AFourQuarkContractionMT;
  *  GammaMU and GammaMUGamma5 sum their four components.
@@ -134,10 +132,14 @@ public:
 private:
     static std::vector<Gamma::Algebra> gammaList(const std::string &name);
     static std::vector<int> parseTimes(const std::string &str, const int nt);
+    // field index in the set mes of each ioname
+    std::vector<unsigned int> fieldIndex(const std::string &mes,
+                                         const std::vector<std::string> &ionames);
 private:
     std::vector<std::string>                 gnames1_, gnames2_;
     std::vector<std::vector<Gamma::Algebra>> gammas1_, gammas2_;
     std::vector<std::string>                 ionames1_, ionames2_;
+    std::vector<unsigned int>                field1_, field2_;
     std::vector<int>                         tseps_, translations_;
 };
 
@@ -154,7 +156,7 @@ TA2AFigureEight<FImpl>::TA2AFigureEight(const std::string name)
 template <typename FImpl>
 std::vector<std::string> TA2AFigureEight<FImpl>::getInput(void)
 {
-    return {par().v, par().w1, par().w2};
+    return {par().v, par().w1, par().w2, par().mes1, par().mes2};
 }
 
 template <typename FImpl>
@@ -212,6 +214,27 @@ std::vector<int> TA2AFigureEight<FImpl>::parseTimes(const std::string &str, cons
 }
 
 template <typename FImpl>
+std::vector<unsigned int> TA2AFigureEight<FImpl>::fieldIndex(const std::string &mes,
+                                                             const std::vector<std::string> &ionames)
+{
+    const auto                &names = envGet(A2ADistributedMatrix<ComplexD>, mes).getNames();
+    std::vector<unsigned int> index;
+
+    for (auto &ioname: ionames)
+    {
+        auto it = std::find(names.begin(), names.end(), ioname);
+
+        if (it == names.end())
+        {
+            HADRONS_ERROR(Definition, "'" + mes + "' has no field '" + ioname + "'");
+        }
+        index.push_back(it - names.begin());
+    }
+
+    return index;
+}
+
+template <typename FImpl>
 void TA2AFigureEight<FImpl>::setup(void)
 {
     const int nt = env().getDim().back();
@@ -241,6 +264,8 @@ void TA2AFigureEight<FImpl>::setup(void)
     {
         HADRONS_ERROR(Size, "ionames2 must hold one ioname or as many as ionames1");
     }
+    field1_ = fieldIndex(par().mes1, ionames1_);
+    field2_ = fieldIndex(par().mes2, ionames2_);
 
     tseps_ = strToVec<int>(par().tseps);
     if (tseps_.empty())
@@ -274,6 +299,9 @@ void TA2AFigureEight<FImpl>::execute(void)
     auto &w1 = envGet(std::vector<FermionField>, par().w1);
     auto &w2 = envGet(std::vector<FermionField>, par().w2);
 
+    const auto &mesSet1 = envGet(A2ADistributedMatrix<ComplexD>, par().mes1);
+    const auto &mesSet2 = envGet(A2ADistributedMatrix<ComplexD>, par().mes2);
+
     GridBase *grid = envGetGrid(FermionField);
 
     const int nsc = Ns*Nc;
@@ -301,6 +329,16 @@ void TA2AFigureEight<FImpl>::execute(void)
     }
     const int cols1 = nV;
     const int cols2 = nLowS + nHigh*ntG;
+    if ((int)mesSet1.getNi() != nW1 || (int)mesSet1.getNj() != cols1
+        || (int)mesSet2.getNi() != nW1 || (int)mesSet2.getNj() != cols2)
+    {
+        HADRONS_ERROR(Size, "meson fields '" + par().mes1 + "' ("
+                            + std::to_string(mesSet1.getNi()) + "x" + std::to_string(mesSet1.getNj())
+                            + ") and '" + par().mes2 + "' (" + std::to_string(mesSet2.getNi())
+                            + "x" + std::to_string(mesSet2.getNj()) + ") do not match the vectors ("
+                            + std::to_string(nW1) + "x" + std::to_string(cols1) + ", "
+                            + std::to_string(nW1) + "x" + std::to_string(cols2) + ")");
+    }
     // A t-group receives only the meson-field columns it can cut: the low
     // modes and the high modes at its local operator times, compacted as
     // [low | (hit, local t, sc)].
@@ -396,7 +434,7 @@ void TA2AFigureEight<FImpl>::execute(void)
         }
     }
 
-    // File columns this t-group loads, in the compacted order.
+    // Meson-field columns this t-group fetches, in the compacted order.
     auto groupCols = [nsc, nHit, nt, ntG, tl0](const int nLowW)
     {
         std::vector<unsigned int> cols(nLowW);
@@ -425,33 +463,26 @@ void TA2AFigureEight<FImpl>::execute(void)
         return cols;
     };
 
-    A2AMatrixLoadTimings             ioTimings;
-    std::vector<A2AMatrix<ComplexD>> mes1(nmom1), mes2(nmom2), mesAll;
-    auto addFiles = [&](std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> &io,
-                        std::vector<std::vector<unsigned int>> &cut,
-                        const std::string &stem, const std::vector<std::string> &ionames,
-                        const int tK, const int cols, const std::vector<unsigned int> &load)
+    // Both meson fields of one t_K, cut to this t-group's columns; an empty
+    // request list on rounds past this group's last t_K.
+    typedef typename A2ADistributedMatrix<ComplexD>::Request Request;
+    std::vector<A2AMatrix<ComplexD>> mes1, mes2;
+    uint64_t                         fetchBytes = 0;
+    auto fetchMes = [&](const int round)
     {
-        for (auto &ioname: ionames)
+        std::vector<Request> want1, want2;
+
+        if (round < (int)groupTK.size())
         {
-            std::stringstream ss;
-            ss << stem << "." << vm().getTrajectory() << "/" << ioname
-               << ".t" << std::setfill('0') << std::setw(4) << tK << ".h5";
-            io.emplace_back(ss.str(), ioname, 1, nW1, cols);
-            cut.push_back(load);
+            const unsigned int tK = groupTK[round];
+
+            for (auto n: field1_) want1.push_back({n, tK, load1});
+            for (auto n: field2_) want2.push_back({n, tK, load2});
         }
-    };
-    // Both meson fields of one t_K in a single distributed load, cut to
-    // this t-group's columns by the readers.
-    auto readMes = [&](const int tK)
-    {
-        std::vector<A2AMatrixIo<HADRONS_A2AM_IO_TYPE>> io;
-        std::vector<std::vector<unsigned int>>         cut;
-        addFiles(io, cut, par().mes1, ionames1_, tK, cols1, load1);
-        addFiles(io, cut, par().mes2, ionames2_, tK, cols2, load2);
-        loadSlicesDistributed(mesAll, io, &tGroup, cut, &ioTimings);
-        for (int p = 0; p < nmom1; ++p) mes1[p] = std::move(mesAll[p]);
-        for (int p = 0; p < nmom2; ++p) mes2[p] = std::move(mesAll[nmom1 + p]);
+        mesSet1.fetch(mes1, want1, &tGroup);
+        mesSet2.fetch(mes2, want2, &tGroup);
+        for (auto &m: mes1) fetchBytes += sizeof(ComplexD)*m.size();
+        for (auto &m: mes2) fetchBytes += sizeof(ComplexD)*m.size();
     };
     auto loadMes = [&](const int mfIndex, std::vector<A2AMatrix<ComplexD>> &mats, const int cols)
     {
@@ -464,13 +495,18 @@ void TA2AFigureEight<FImpl>::execute(void)
     std::array<double, 2> closeTimings = {};
     std::array<double, 3> ringTimings  = {};
 
-    // Collective within the t-group only: the groups do not wait on each
-    // other until CloseRing.
-    for (int tK: groupTK)
+    // fetch is collective over the grid, so every rank runs as many rounds
+    // as the group with the most t_K.
+    RealD nRound = groupTK.size();
+    grid->GlobalMax(nRound);
+    for (int round = 0; round < (int)nRound; ++round)
     {
-        startTimer("Read meson fields");
-        readMes(tK);
-        stopTimer("Read meson fields");
+        startTimer("Fetch meson fields");
+        fetchMes(round);
+        stopTimer("Fetch meson fields");
+        if (round >= (int)groupTK.size()) continue;
+
+        const int tK = groupTK[round];
 
         std::vector<int> ops;
         for (int t = 0; t < nt; ++t)
@@ -546,17 +582,8 @@ void TA2AFigureEight<FImpl>::execute(void)
     // The VM keeps this module until the job ends; do not keep its buffers.
     ms.Deallocate();
 
-    // h5 read per rank: max is what every rank waits on, sum the total work.
-    double readMax = ioTimings.read, readSum = ioTimings.read;
-    grid->GlobalMax(readMax);
-    grid->GlobalSum(readSum);
-    LOG(Message) << "MF read: " << ioTimings.files << " files, "
-                 << sizeString(ioTimings.fileBytes) << " on disk, "
-                 << sizeString(ioTimings.bytes) << " received; h5 read max " << readMax
-                 << " us, sum " << readSum << " us; boss: read " << ioTimings.read
-                 << " us, cut " << ioTimings.cut << " us, setup " << ioTimings.setup
-                 << " us, bcast " << ioTimings.bcast << " us, cast " << ioTimings.cast
-                 << " us, total " << ioTimings.total << " us" << std::endl;
+    LOG(Message) << "MF fetch: " << (int)nRound << " rounds, "
+                 << sizeString(fetchBytes) << " received by the boss" << std::endl;
     LOG(Message) << "Detail (us): step 1 " << loopTimings[0]
                  << ", step 2 " << loopTimings[1] << ", sites " << closeTimings[0]
                  << ", sum " << closeTimings[1] << ", reduce " << ringTimings[0]

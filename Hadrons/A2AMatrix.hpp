@@ -133,8 +133,8 @@ public:
     // One timeslice from a file that holds exactly one, as written under
     // A2AMesonField's timeSliceIO layout, read by the calling rank alone (no
     // communication). load() always fills [0, nt_) of its container and so
-    // cannot place a slice at an arbitrary index. loadSlicesDistributed
-    // spreads these reads over ranks and broadcasts the results.
+    // cannot place a slice at an arbitrary index. A2ADistributedMatrix::load
+    // spreads these reads over ranks.
     void readSlice(A2AMatrix<T> &m, std::string datasetName="");
     // readSlice on the boss, broadcast over grid if given.
     template <typename MatType>
@@ -191,6 +191,12 @@ public:
     // The requests reach the owners first, so no rank needs to know who
     // wants its slices; owners cut and reply with AllToAllV.
     void fetch(std::vector<A2AMatrix<T>> &out, const std::vector<Request> &want) const;
+    // Collective over grid: every rank of comm passes the same want and
+    // receives every cut. Each cut is fetched by one rank of comm
+    // (A2AMatrixReaders) and broadcast within comm, so it crosses the
+    // network to comm once rather than once per rank.
+    void fetch(std::vector<A2AMatrix<T>> &out, const std::vector<Request> &want,
+               CartesianCommunicator *comm) const;
 private:
     unsigned int index(const unsigned int n, const unsigned int t) const;
 private:
@@ -1074,17 +1080,15 @@ void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::s
 }
 
 /******************************************************************************
- *          Distributed load of single-timeslice (timeSliceIO) matrices       *
+ *       Helpers of A2ADistributedMatrix (timeSliceIO loads and cuts)         *
  ******************************************************************************/
-// Totals over calls of loadSlicesDistributed, in microseconds and bytes.
-// read and cut (to the requested columns) are this rank's own reader time,
-// zero on ranks that read nothing; setup (reader table), bcast, cast and
-// total (the whole call) are wall time on this rank. files counts every
-// file of every call once, fileBytes their size on disk and bytes what
-// this rank received (after the cut).
+// Totals of A2ADistributedMatrix::load on this rank, in microseconds and
+// bytes: read and cast of its own slices, total the whole call. files counts
+// the slices it read, fileBytes their size on disk and bytes their size in
+// memory.
 struct A2AMatrixLoadTimings
 {
-    double   setup{0.}, read{0.}, cut{0.}, bcast{0.}, cast{0.}, total{0.};
+    double   read{0.}, cast{0.}, total{0.};
     uint64_t files{0}, fileBytes{0}, bytes{0};
 };
 
@@ -1128,87 +1132,6 @@ void A2AMatrixCutColumns(T *out, const A2AMatrix<T> &m, const std::vector<unsign
             out[i*nc + j] = m(i, cols[j]);
         }
     });
-}
-
-// Every file of io (one timeslice each) on every rank of comm, as out[f]
-// in OutT. Collective over comm only: a grid, or a sub-communicator such
-// as the ranks sharing a time coordinate. Each file is read by one rank
-// (A2AMatrixReaders), so the opens and reads overlap; every rank then
-// receives each file by a broadcast from its reader and casts it on
-// arrival, so only the readers' own files are ever held in the file type T.
-//
-// cols, if not empty, holds one column list per file (an empty list keeps
-// every column): the reader cuts its file to those columns, in that order,
-// before the broadcast, so out[f] is ni x cols[f].size() and only the cut
-// is sent.
-template <typename T, typename OutT>
-void loadSlicesDistributed(std::vector<A2AMatrix<OutT>> &out,
-                           std::vector<A2AMatrixIo<T>> &io,
-                           CartesianCommunicator *comm,
-                           const std::vector<std::vector<unsigned int>> &cols = {},
-                           A2AMatrixLoadTimings *timings = nullptr)
-{
-    const double              t0     = usecond();
-    const unsigned int        nFiles = io.size();
-    const std::vector<int>    reader = A2AMatrixReaders(comm, nFiles);
-    const int                 me     = comm->ThisRank();
-    std::vector<A2AMatrix<T>> own(nFiles);
-    A2AMatrix<T>              buf;
-    double                    t;
-
-    out.resize(nFiles);
-    if (timings) timings->setup += usecond() - t0;
-
-    GRID_ASSERT(cols.empty() || cols.size() == nFiles);
-
-    t = usecond();
-    for (unsigned int f = 0; f < nFiles; ++f)
-    {
-        if (reader[f] == me) io[f].readSlice(own[f]);
-    }
-    if (timings) timings->read += usecond() - t;
-
-    t = usecond();
-    for (unsigned int f = 0; f < nFiles; ++f)
-    {
-        if (reader[f] != me || cols.empty() || cols[f].empty()) continue;
-
-        A2AMatrix<T> c(own[f].rows(), cols[f].size());
-
-        A2AMatrixCutColumns(c.data(), own[f], cols[f]);
-        own[f] = std::move(c);
-    }
-    if (timings) timings->cut += usecond() - t;
-
-    for (unsigned int f = 0; f < nFiles; ++f)
-    {
-        const bool    mine   = (reader[f] == me);
-        A2AMatrix<T> &m      = mine ? own[f] : buf;
-        unsigned int  dim[2] = {0, 0};
-
-        t = usecond();
-        if (mine)
-        {
-            dim[0] = m.rows();
-            dim[1] = m.cols();
-        }
-        comm->Broadcast(reader[f], dim, sizeof(dim));
-        if (!mine) m.resize(dim[0], dim[1]);
-        comm->Broadcast(reader[f], m.data(), sizeof(T)*m.size());
-        if (timings) timings->bcast += usecond() - t;
-
-        t = usecond();
-        out[f] = m.template cast<OutT>();
-        if (mine) m.resize(0, 0);
-        if (timings)
-        {
-            timings->cast  += usecond() - t;
-            timings->files     += 1;
-            timings->fileBytes += io[f].getSize();
-            timings->bytes     += sizeof(T)*out[f].size();
-        }
-    }
-    if (timings) timings->total += usecond() - t0;
 }
 
 /******************************************************************************
@@ -1465,6 +1388,36 @@ void A2ADistributedMatrix<T>::fetch(std::vector<A2AMatrix<T>> &out,
             out[k] = Eigen::Map<const A2AMatrix<T>>(recv.data() + size, ni_, nc);
             size  += ni_*nc;
         }
+    }
+}
+
+template <typename T>
+void A2ADistributedMatrix<T>::fetch(std::vector<A2AMatrix<T>> &out,
+                                    const std::vector<Request> &want,
+                                    CartesianCommunicator *comm) const
+{
+    const std::vector<int>    fetcher = A2AMatrixReaders(comm, want.size());
+    const int                 me      = comm->ThisRank();
+    std::vector<Request>      mine;
+    std::vector<unsigned int> k;
+    std::vector<A2AMatrix<T>> got;
+
+    for (unsigned int i = 0; i < want.size(); ++i)
+    {
+        if (fetcher[i] != me) continue;
+        mine.push_back(want[i]);
+        k.push_back(i);
+    }
+    fetch(got, mine);
+    out.resize(want.size());
+    for (unsigned int j = 0; j < k.size(); ++j)
+    {
+        out[k[j]] = std::move(got[j]);
+    }
+    for (unsigned int i = 0; i < want.size(); ++i)
+    {
+        if (fetcher[i] != me) out[i].resize(ni_, want[i].cols.size());
+        comm->Broadcast(fetcher[i], out[i].data(), sizeof(T)*out[i].size());
     }
 }
 

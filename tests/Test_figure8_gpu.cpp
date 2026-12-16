@@ -20,7 +20,8 @@
  * Test_figure8_compare. Grid's parallel RNG is independent of the
  * decomposition, so both jobs then hold identical vectors.
  * The meson fields come from A2AMesonField with the same parameters, but
- * written timeSliceIO, the layout A2AFigureEight reads.
+ * written timeSliceIO and read back by MIO::LoadDistributedA2AMesonField
+ * into the sets pi and K that A2AFigureEight fetches from.
  *
  * Loops as in fq_B: loop 1 = pion-like (mf_pi, W_l), loop 2 = kaon-like
  * ls_wv (mf_K, W_s), both at t_K = --th. tseps = --dmax, so tau = 0..dmax
@@ -181,14 +182,19 @@ int main(int argc, char *argv[])
         mfPar.mom         = momPar(lt.nmom);
         mfPar.timeSliceIO = true;
         application.createModule<MContraction::A2AMesonField>("mf_" + lt.name, mfPar);
+
+        MIO::LoadDistributedA2AMesonFieldPar loadPar;
+        loadPar.mes     = "mf_" + lt.name;
+        loadPar.ionames = ionames(lt.nmom);
+        application.createModule<MIO::LoadDistributedA2AMesonField>(lt.name, loadPar);
     }
 
     MContraction::A2AFigureEightPar f8;
     f8.v            = "V_l";
     f8.w1           = "W_l";
     f8.w2           = "W_s";
-    f8.mes1         = "mf_pi";
-    f8.mes2         = "mf_K";
+    f8.mes1         = "pi";
+    f8.mes2         = "K";
     f8.ionames1     = ionames(nmom);
     f8.ionames2     = ionames(1);
     f8.translations = trans;
