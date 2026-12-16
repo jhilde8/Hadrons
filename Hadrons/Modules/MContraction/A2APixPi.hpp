@@ -228,9 +228,11 @@ void TA2APixPi<FImpl>::setup(void)
         }
     }
 
-    // products, each owned by the owner of its right factor pi_-p
-    std::vector<std::string> prodNames(names.size()*deltas_.size()*2);
-    std::vector<int>         owner(prodNames.size()*nt);
+    // products, each owned by the owner of its right factor pi_-p, rows at
+    // the left factor's time
+    std::vector<std::string>  prodNames(names.size()*deltas_.size()*2);
+    std::vector<int>          owner(prodNames.size()*nt);
+    std::vector<unsigned int> rowTime(prodNames.size());
 
     for (unsigned int n = 0; n < names.size(); ++n)
     for (unsigned int d = 0; d < deltas_.size(); ++d)
@@ -240,13 +242,14 @@ void TA2APixPi<FImpl>::setup(void)
 
         prodNames[i] = momentumTag(mom[n].p) + "_d" + ((o == 0) ? "R" : "L")
                        + std::to_string(deltas_[d]);
+        rowTime[i]   = (o == 0) ? 0 : deltas_[d];
         for (unsigned int t = 0; t < nt; ++t)
         {
             owner[i*nt + t] = pi.owner(partner_[n], (o == 0) ? (t + deltas_[d]) % nt : t);
         }
     }
     envCreate(A2ADistributedMatrix<ComplexD>, getName(), 1, envGetGrid(FermionField),
-              prodNames, owner);
+              prodNames, owner, rowTime);
 }
 
 // execution ///////////////////////////////////////////////////////////////////

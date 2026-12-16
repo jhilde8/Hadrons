@@ -37,17 +37,30 @@ BEGIN_HADRONS_NAMESPACE
 
 /******************************************************************************
  *  K->pipi type 1/2 (figure-8) contractions on the GPU. Two loops at the
- *  operator point x, each closed through one meson field at the hadron time
- *  t_K,
+ *  operator point x,
  *
- *    L1_p(x) = V(x) M1_p(t_K) W1(x)^dagger      (W1 = W_l)
- *    L2_p(x) = V(x) M2_p(t_K) W2(x)^dagger      (W2 = W_s, ls_wv kaon)
+ *    L1_p(x) = V(x) M1_p(t1) W1(x)^dagger       (W1 = W_l)
+ *    L2(x)   = V(x) M2(t_K) W2(x)^dagger        (W2 = W_s, ls_wv kaon)
  *
  *  are contracted with a Gamma pair in the four structures of
  *  A2AFourQuarkContractionMT (sort0 2Tr cdiag, sort1 1Tr cdiag, sort2 2Tr
  *  cmix, sort3 1Tr cmix) and summed over space, for every t_K in
- *  translations and every operator time t_op = t_K + tau, tau = 0..tsep.
- *  Loops are built and closed one chunk at a time and never stored.
+ *  translations and every operator time t_op = t_K + tau. Loops are built
+ *  and closed one chunk at a time and never stored.
+ *
+ *  type selects the loop-1 time and the operator window:
+ *
+ *    0  t1 = t_K, tau = 0..tsep (both meson fields at t_K; the pairing
+ *       Test_figure8_gpu checks against A2AFourQuarkContractionMT)
+ *    2  t1 = t_K + tsep, tau = 0..tsep-1; M1 the two-pion products of
+ *       A2APixPi, labelled by the earlier pion time
+ *
+ *  The rows of M1_p sit at t1 plus the row time mes1 carries for the field
+ *  (A2ADistributedMatrix::getRowTimes: 0 for single pions and A2APixPi's
+ *  dR, Delta for dL), and the V high modes there close them. Fields
+ *  sharing a row time form one stack and one loop build; the
+ *  stacks fill consecutive momenta of one closer slab, so the kaon loop is
+ *  built once per t_K and closed against all of them.
  *
  *  This module drives A2AModeSum directly, as A2AMesonField drives
  *  A2ASpatialSum: the blocking is exposed here.
@@ -64,16 +77,18 @@ BEGIN_HADRONS_NAMESPACE
  *  sets in memory (MIO::LoadDistributedA2AMesonField), rows = the W1 modes
  *  (left), columns = the expanded V of the loop's flavour (right).
  *  ionames1 names one field of mes1 per momentum p; ionames2 names either
- *  as many fields of mes2 (p paired with p) or one (broadcast to every p).
+ *  as many fields of mes2 (p paired with p, type 0 with one row time) or
+ *  one (broadcast to every p; the only choice for type 2).
  *
  *  The ranks sharing a time coordinate (a t-group) work only on the t_K
- *  whose window t_K + [0, maxTsep] reaches one of their operator times.
- *  For each, the group fetches from the sets the slices at t_K cut to the
- *  columns it can use (the low modes and the high modes at its local
- *  operator times), each cut fetched by one rank of the group and
- *  broadcast within it. fetch is collective over the grid, so the groups
- *  step together in rounds: round r fetches each group's r-th t_K, a group
- *  with fewer asking for nothing. Each group orders its t_K by position
+ *  whose operator window reaches one of their operator times. For each,
+ *  the group fetches from the sets the slices it needs (the kaon at t_K,
+ *  then M1 at each t1) cut to the columns it can use (the low modes and
+ *  the high modes at its local operator times), each cut fetched by one
+ *  rank of the group and broadcast within it. fetch is collective over the
+ *  grid, so the groups step together in rounds: round r fetches each
+ *  group's r-th t_K, a group with fewer, or with no operator time in a
+ *  t1's window, asking for nothing. Each group orders its t_K by position
  *  relative to its first local time, so with every t_K translated round r
  *  gives every group the same number of operator times and none waits on
  *  another.
@@ -86,8 +101,8 @@ BEGIN_HADRONS_NAMESPACE
  *    <output>/<name>_<ioname1>_t<tsep>.<traj>.h5
  *
  *  holding <name>_<g1>_<g2>_sort<n>_dt_<tK>: a length-nt correlator over
- *  tau, filled for tau = 0..tsep. Written by the boss rank after the ring
- *  reduce and gather.
+ *  tau, filled over the type's window. Written by the boss rank after the
+ *  ring reduce and gather.
  ******************************************************************************/
 BEGIN_MODULE_NAMESPACE(MContraction)
 
@@ -95,6 +110,7 @@ class A2AFigureEightPar: Serializable
 {
 public:
     GRID_SERIALIZABLE_CLASS_MEMBERS(A2AFigureEightPar,
+                                    int,         type,
                                     std::string, v,
                                     std::string, w1,
                                     std::string, w2,
@@ -138,11 +154,28 @@ private:
     std::vector<unsigned int> fieldIndex(const std::string &mes,
                                          const std::vector<std::string> &ionames);
 private:
+    // Loop-1 fields with rows at t1 + rowTime, slab momenta p0 .. p0+n-1.
+    struct RowGroup
+    {
+        int rowTime, p0, n;
+    };
+    // Loop-1 slices at t1 = t_K + dt, closed for the tsep indices seps,
+    // whose operator windows end at tau = maxTau at most.
+    struct Stage
+    {
+        int              dt, maxTau;
+        std::vector<int> seps;
+    };
+private:
     std::vector<std::string>                 gnames1_, gnames2_;
     std::vector<std::vector<Gamma::Algebra>> gammas1_, gammas2_;
     std::vector<std::string>                 ionames1_, ionames2_;
     std::vector<unsigned int>                field1_, field2_;
-    std::vector<int>                         tseps_, translations_;
+    std::vector<int>                         tseps_, lastTau_, translations_;
+    // slab momentum -> ionames1 index, and back
+    std::vector<unsigned int>                order1_, slab1_;
+    std::vector<RowGroup>                    groups1_;
+    std::vector<Stage>                       stages_;
 };
 
 MODULE_REGISTER(A2AFigureEight, ARG(TA2AFigureEight<FIMPL>), MContraction);
@@ -242,6 +275,11 @@ void TA2AFigureEight<FImpl>::setup(void)
 {
     const int nt = env().getDim().back();
 
+    if (par().type != 0 && par().type != 2)
+    {
+        HADRONS_ERROR(Argument, "type must be 0 or 2 (type 1 is not implemented yet)");
+    }
+
     gnames1_ = strToVec<std::string>(par().gammas1);
     gnames2_ = strToVec<std::string>(par().gammas2);
     if (gnames1_.empty() || gnames1_.size() != gnames2_.size())
@@ -270,6 +308,34 @@ void TA2AFigureEight<FImpl>::setup(void)
     field1_ = fieldIndex(par().mes1, ionames1_);
     field2_ = fieldIndex(par().mes2, ionames2_);
 
+    // Loop-1 fields grouped by row time, in order of first appearance; the
+    // fields of a group are consecutive slab momenta.
+    const auto &rowTime = envGet(A2ADistributedMatrix<ComplexD>, par().mes1).getRowTimes();
+    order1_.clear();
+    groups1_.clear();
+    for (unsigned int p = 0; p < field1_.size(); ++p)
+    {
+        if (std::find(order1_.begin(), order1_.end(), p) != order1_.end()) continue;
+
+        RowGroup g = {(int)rowTime[field1_[p]], (int)order1_.size(), 0};
+        for (unsigned int q = p; q < field1_.size(); ++q)
+        {
+            if ((int)rowTime[field1_[q]] == g.rowTime)
+            {
+                order1_.push_back(q);
+                g.n++;
+            }
+        }
+        groups1_.push_back(g);
+    }
+    slab1_.resize(order1_.size());
+    for (unsigned int k = 0; k < order1_.size(); ++k) slab1_[order1_[k]] = k;
+    if (ionames2_.size() != 1 && (par().type == 2 || groups1_.size() != 1))
+    {
+        HADRONS_ERROR(Size, "ionames2 must hold one ioname for type 2 or for "
+                            "loop-1 fields at several row times");
+    }
+
     tseps_ = strToVec<int>(par().tseps);
     if (tseps_.empty())
     {
@@ -277,10 +343,30 @@ void TA2AFigureEight<FImpl>::setup(void)
     }
     for (int ts: tseps_)
     {
-        if (ts < 0 || ts >= nt)
+        if (ts < 0 || ts >= nt || (par().type == 2 && ts < 1))
         {
-            HADRONS_ERROR(Range, "tsep " + std::to_string(ts) + " outside [0, nt)");
+            HADRONS_ERROR(Range, "tsep " + std::to_string(ts) + " outside ["
+                                 + std::to_string(par().type == 2) + ", nt)");
         }
+    }
+
+    // type 0: one loop-1 slice at t_K for every tsep, tau = 0..tsep.
+    // type 2: the slice at t_K + tsep for each tsep, tau = 0..tsep-1.
+    lastTau_.clear();
+    stages_.clear();
+    for (int sep = 0; sep < (int)tseps_.size(); ++sep)
+    {
+        lastTau_.push_back(tseps_[sep] - (par().type == 2));
+        if (par().type == 2)
+        {
+            stages_.push_back({tseps_[sep], lastTau_[sep], {sep}});
+        }
+    }
+    if (par().type == 0)
+    {
+        std::vector<int> seps(tseps_.size());
+        std::iota(seps.begin(), seps.end(), 0);
+        stages_.push_back({0, *std::max_element(lastTau_.begin(), lastTau_.end()), seps});
     }
 
     translations_ = parseTimes(par().translations, nt);
@@ -353,7 +439,10 @@ void TA2AFigureEight<FImpl>::execute(void)
     const int nSep       = tseps_.size();
     const int nPr        = gammas1_.size();
     const int maxTsep    = *std::max_element(tseps_.begin(), tseps_.end());
+    const int maxTau     = *std::max_element(lastTau_.begin(), lastTau_.end());
     const int nTau       = maxTsep + 1;
+    int       maxGroup   = 0;
+    for (auto &g: groups1_) maxGroup = std::max(maxGroup, g.n);
     const int maxRows    = std::min(par().maxRows, std::max(nLow, nHigh));
     const int maxBatches = par().maxBatches;
     const A2AModeSumStep2 step2 = par().loopKernel ? A2AModeSumStep2::LoopKernel
@@ -370,7 +459,7 @@ void TA2AFigureEight<FImpl>::execute(void)
     {
         for (int t = 0; t < nt; ++t)
         {
-            if (((tl0 + t - tK)%ntG + ntG)%ntG <= maxTsep)
+            if (((tl0 + t - tK)%ntG + ntG)%ntG <= maxTau)
             {
                 groupTK.push_back(tK);
                 break;
@@ -383,13 +472,18 @@ void TA2AFigureEight<FImpl>::execute(void)
     std::stable_sort(groupTK.begin(), groupTK.end(),
                      [&rel](const int a, const int b) { return rel(a) < rel(b); });
 
-    LOG(Message) << "K->pipi figure-8 contractions" << std::endl;
+    LOG(Message) << "K->pipi figure-8 contractions, type " << par().type << std::endl;
     LOG(Message) << "V: '" << par().v << "' W1: '" << par().w1 << "' W2: '"
                  << par().w2 << "'" << std::endl;
     LOG(Message) << "nHit = " << nHit << ", nLow = " << nLow << ", nLowS = "
                  << nLowS << std::endl;
     LOG(Message) << "Meson fields: '" << par().mes1 << "' (" << nmom1 << "), '"
                  << par().mes2 << "' (" << nmom2 << ")" << std::endl;
+    for (auto &g: groups1_)
+    {
+        LOG(Message) << "  " << g.n << " loop-1 fields with rows at t1 + "
+                     << g.rowTime << std::endl;
+    }
     LOG(Message) << "t_K: " << translations_.size() << " times (" << groupTK.size()
                  << " in this t-group), tseps: " << par().tseps << std::endl;
     LOG(Message) << "maxRows = " << maxRows << ", maxBatches = " << maxBatches
@@ -401,7 +495,7 @@ void TA2AFigureEight<FImpl>::execute(void)
     sz.nHighV     = nHigh;
     sz.maxRows    = maxRows;
     sz.maxK       = std::max(nW1, nW2);
-    sz.maxNmom    = nmom1;
+    sz.maxNmom    = std::max(maxGroup, nmom2);
     sz.maxBatches = maxBatches;
     sz.nVHigh     = 1;
     sz.nW         = 2;
@@ -412,10 +506,11 @@ void TA2AFigureEight<FImpl>::execute(void)
 
     startTimer("Allocate");
     ms.Allocate(grid, sz);
-    ms.AllocateClose(gammas1_, gammas2_, tseps_);
+    ms.AllocateClose(gammas1_, gammas2_, tseps_, nmom1);
+    // loop 2 at every local operator time of a t_K, kept for all stages
     const size_t site = (size_t)ms.nxyz*nsc*nsc;
-    deviceVector<scalar> loop1((size_t)maxBatches*site*nmom1);
-    deviceVector<scalar> loop2((size_t)maxBatches*site*nmom2);
+    deviceVector<scalar> loop1((size_t)maxBatches*site*maxGroup);
+    deviceVector<scalar> loop2((size_t)nt*site*nmom2);
     stopTimer("Allocate");
 
     startTimer("Pack vectors");
@@ -471,114 +566,167 @@ void TA2AFigureEight<FImpl>::execute(void)
         return cols;
     };
 
-    // Both meson fields of one t_K, cut to this t-group's columns; an empty
-    // request list on rounds past this group's last t_K.
+    // Cuts from one set; want is empty when this group has no use for a
+    // fetch every group makes.
     typedef typename A2ADistributedMatrix<ComplexD>::Request Request;
     std::vector<A2AMatrix<ComplexD>> mes1, mes2;
     uint64_t                         fetchBytes = 0;
-    auto fetchMes = [&](const int round)
+    auto fetchSet = [&](const A2ADistributedMatrix<ComplexD> &set,
+                        std::vector<A2AMatrix<ComplexD>> &mats, const std::vector<Request> &want)
     {
-        std::vector<Request> want1, want2;
-
-        if (round < (int)groupTK.size())
-        {
-            const unsigned int tK = groupTK[round];
-
-            for (auto n: field1_) want1.push_back({n, tK, load1});
-            for (auto n: field2_) want2.push_back({n, tK, load2});
-        }
-        mesSet1.fetch(mes1, want1, &tGroup);
-        mesSet2.fetch(mes2, want2, &tGroup);
-        for (auto &m: mes1) fetchBytes += sizeof(ComplexD)*m.size();
-        for (auto &m: mes2) fetchBytes += sizeof(ComplexD)*m.size();
+        startTimer("Fetch meson fields");
+        set.fetch(mats, want, &tGroup);
+        stopTimer("Fetch meson fields");
+        for (auto &m: mats) fetchBytes += sizeof(ComplexD)*m.size();
     };
-    auto loadMes = [&](const int mfIndex, std::vector<A2AMatrix<ComplexD>> &mats, const int cols)
+    auto loadMes = [&](const int mfIndex, const std::vector<A2AMatrix<ComplexD>> &mats,
+                       const int p0, const int n, const int cols)
     {
         std::vector<const scalar *> ptrs;
-        for (auto &m: mats) ptrs.push_back(m.data());
+        for (int p = p0; p < p0 + n; ++p) ptrs.push_back(mats[p].data());
+        startTimer("Load meson fields");
         ms.LoadMesonField(mfIndex, ptrs, nW1, cols);
+        stopTimer("Load meson fields");
+    };
+    // V high modes at hadron time th, repacked only when th changes.
+    int  packedTh = -1;
+    auto packHigh = [&](const int th)
+    {
+        if (th == packedTh) return;
+        startTimer("Pack vectors");
+        fields.clear();
+        for (int h = 0; h < nHit; ++h)
+        for (int sc = 0; sc < nsc; ++sc)
+        {
+            fields.push_back(nLow + (h*ntG + th)*nsc + sc);
+        }
+        ms.PackVHigh(0, v, fields);
+        stopTimer("Pack vectors");
+        packedTh = th;
     };
 
     std::array<double, 2> loopTimings  = {};
     std::array<double, 2> closeTimings = {};
     std::array<double, 3> ringTimings  = {};
 
+    // Loop slices at local operator times ts (at most maxBatches) from
+    // stack mf and W set w, slice j written to out[j].
+    auto buildLoops = [&](const int mf, const int w, const int nmom, const int nLowW,
+                          const std::vector<int> &ts, const std::vector<scalar *> &out)
+    {
+        const int                            nb = ts.size();
+        std::vector<std::vector<int>>        cols(nb);
+        std::vector<typename ModeSum::Batch> b(nb);
+
+        for (int j = 0; j < nb; ++j)
+        {
+            cols[j] = colsAt(nLowW, ts[j]);
+            b[j]    = {ts[j], 0, w, j, out[j]};
+        }
+        startTimer("Loops");
+        for (unsigned int ib = 0; ib < blocks.size(); ++ib)
+        {
+            for (int j = 0; j < nb; ++j) ms.CutMesonField(j, mf, blockRows[ib], cols[j]);
+            ms.Compute(nmom, blocks[ib], b, ib > 0, step2, &loopTimings);
+        }
+        stopTimer("Loops");
+    };
+
     // fetch is collective over the grid, so every rank runs as many rounds
-    // as the group with the most t_K.
+    // as the group with the most t_K, each with one kaon fetch and one
+    // loop-1 fetch per stage.
     RealD nRound = groupTK.size();
     grid->GlobalMax(nRound);
     for (int round = 0; round < (int)nRound; ++round)
     {
-        startTimer("Fetch meson fields");
-        fetchMes(round);
-        stopTimer("Fetch meson fields");
-        if (round >= (int)groupTK.size()) continue;
+        const bool           active = round < (int)groupTK.size();
+        const int            tK     = active ? groupTK[round] : 0;
+        auto                 tauOf  = [tl0, tK, ntG](const int t) { return ((tl0 + t - tK)%ntG + ntG)%ntG; };
+        std::vector<int>     ops;
+        std::vector<Request> want;
 
-        const int tK = groupTK[round];
-
-        std::vector<int> ops;
-        for (int t = 0; t < nt; ++t)
+        if (active)
         {
-            if (((tl0 + t - tK)%ntG + ntG)%ntG <= maxTsep) ops.push_back(t);
-        }
-
-        startTimer("Load meson fields");
-        loadMes(0, mes1, cols1L);
-        loadMes(1, mes2, cols2L);
-        stopTimer("Load meson fields");
-
-        startTimer("Pack vectors");
-        fields.clear();
-        for (int h = 0; h < nHit; ++h)
-        for (int sc = 0; sc < nsc; ++sc)
-        {
-            fields.push_back(nLow + (h*ntG + tK)*nsc + sc);
-        }
-        ms.PackVHigh(0, v, fields);
-        stopTimer("Pack vectors");
-
-        for (unsigned int c0 = 0; c0 < ops.size(); c0 += maxBatches)
-        {
-            int nb = std::min((int)ops.size() - (int)c0, maxBatches);
-            std::vector<std::vector<int>>     cols1T(nb), cols2T(nb);
-            std::vector<typename ModeSum::Batch> b1(nb), b2(nb);
-
-            for (int j = 0; j < nb; ++j)
+            for (int t = 0; t < nt; ++t)
             {
-                int t = ops[c0 + j];
-                cols1T[j] = colsAt(nLow, t);
-                cols2T[j] = colsAt(nLowS, t);
-                b1[j] = {t, 0, 0, j, &loop1[0] + (size_t)j*site*nmom1};
-                b2[j] = {t, 0, 1, j, &loop2[0] + (size_t)j*site*nmom2};
+                if (tauOf(t) <= maxTau) ops.push_back(t);
             }
+            for (auto n: field2_) want.push_back({n, (unsigned int)tK, load2});
+        }
+        fetchSet(mesSet2, mes2, want);
 
-            startTimer("Loops");
-            for (unsigned int ib = 0; ib < blocks.size(); ++ib)
+        // the kaon loop at every operator time of t_K
+        if (active)
+        {
+            loadMes(1, mes2, 0, nmom2, cols2L);
+            packHigh(tK);
+            for (unsigned int c0 = 0; c0 < ops.size(); c0 += maxBatches)
             {
-                for (int j = 0; j < nb; ++j) ms.CutMesonField(j, 0, blockRows[ib], cols1T[j]);
-                ms.Compute(nmom1, blocks[ib], b1, ib > 0, step2, &loopTimings);
-                for (int j = 0; j < nb; ++j) ms.CutMesonField(j, 1, blockRows[ib], cols2T[j]);
-                ms.Compute(nmom2, blocks[ib], b2, ib > 0, step2, &loopTimings);
-            }
-            stopTimer("Loops");
+                const int             nb = std::min((int)ops.size() - (int)c0, maxBatches);
+                std::vector<int>      ts(ops.begin() + c0, ops.begin() + c0 + nb);
+                std::vector<scalar *> out;
 
-            std::vector<typename ModeSum::ClosePair> pairs;
-            for (int j = 0; j < nb; ++j)
-            {
-                int t   = ops[c0 + j];
-                int tau = ((tl0 + t - tK)%ntG + ntG)%ntG;
-                for (int sep = 0; sep < nSep; ++sep)
+                for (int j = 0; j < nb; ++j)
                 {
-                    if (tau <= tseps_[sep])
+                    out.push_back(&loop2[0] + (size_t)(c0 + j)*site*nmom2);
+                }
+                buildLoops(1, 1, nmom2, nLowS, ts, out);
+            }
+        }
+
+        // loop 1 per stage and row group, closed against the kaon loop
+        for (auto &st: stages_)
+        {
+            const unsigned int t1 = (tK + st.dt)%ntG;
+            std::vector<int>   sel;
+
+            for (unsigned int k = 0; k < ops.size(); ++k)
+            {
+                if (tauOf(ops[k]) <= st.maxTau) sel.push_back(k);
+            }
+            want.clear();
+            if (!sel.empty())
+            {
+                for (auto p: order1_) want.push_back({field1_[p], t1, load1});
+            }
+            fetchSet(mesSet1, mes1, want);
+            if (sel.empty()) continue;
+
+            for (auto &g: groups1_)
+            {
+                loadMes(0, mes1, g.p0, g.n, cols1L);
+                packHigh((t1 + g.rowTime)%ntG);
+                for (unsigned int c0 = 0; c0 < sel.size(); c0 += maxBatches)
+                {
+                    const int                                nb = std::min((int)sel.size() - (int)c0, maxBatches);
+                    std::vector<int>                         ts;
+                    std::vector<scalar *>                    out;
+                    std::vector<typename ModeSum::ClosePair> pairs;
+
+                    for (int j = 0; j < nb; ++j)
                     {
-                        pairs.push_back({t, tau, sep, b1[j].loop, b2[j].loop});
+                        ts.push_back(ops[sel[c0 + j]]);
+                        out.push_back(&loop1[0] + (size_t)j*site*g.n);
                     }
+                    buildLoops(0, 0, g.n, nLow, ts, out);
+                    for (int j = 0; j < nb; ++j)
+                    {
+                        const int tau = tauOf(ts[j]);
+
+                        for (int sep: st.seps)
+                        {
+                            if (tau <= lastTau_[sep])
+                            {
+                                pairs.push_back({ts[j], tau, sep, g.p0, out[j],
+                                                 &loop2[0] + (size_t)sel[c0 + j]*site*nmom2});
+                            }
+                        }
+                    }
+                    startTimer("Close");
+                    ms.Close(g.n, nmom2, pairs, &closeTimings);
+                    stopTimer("Close");
                 }
             }
-
-            startTimer("Close");
-            ms.Close(nmom1, nmom2, pairs, &closeTimings);
-            stopTimer("Close");
         }
     }
 
@@ -597,7 +745,7 @@ void TA2AFigureEight<FImpl>::execute(void)
                  << ", sum " << closeTimings[1] << ", reduce " << ringTimings[0]
                  << ", gather " << ringTimings[1] << ", d2h " << ringTimings[2] << std::endl;
 
-    // result is [T][tau][sep][p][ig][sort] over global operator time T.
+    // result is [T][tau][sep][slab p][ig][sort] over global operator time T.
     startTimer("Write");
     if (grid->IsBoss())
     {
@@ -618,10 +766,10 @@ void TA2AFigureEight<FImpl>::execute(void)
             {
                 A2AFigureEightResult out;
                 out.correlator.assign(ntG, ComplexD(0., 0.));
-                for (int tau = 0; tau <= tseps_[sep]; ++tau)
+                for (int tau = 0; tau <= lastTau_[sep]; ++tau)
                 {
                     size_t T   = (tK + tau)%ntG;
-                    size_t idx = ((((T*nTau + tau)*nSep + sep)*nmom1 + p)*nPr + ig)*4 + so;
+                    size_t idx = ((((T*nTau + tau)*nSep + sep)*nmom1 + slab1_[p])*nPr + ig)*4 + so;
                     out.correlator[tau] = result[idx];
                 }
                 std::string dataSet = getName() + "_" + gnames1_[ig] + "_" + gnames2_[ig]

@@ -153,6 +153,10 @@ private:
 // t, the group's lt*nName slices spread over its nodes (A2AMatrixReaders);
 // an explicit owner table replaces this rule. All slices have the same
 // ni x nj, set by load or resize.
+//
+// The rows of slice (n, t) sit at time t + rowTime[n] (0 unless given): a
+// product of two slices labelled by its right factor's time, as A2APixPi's
+// dL, has its rows at the left factor's time.
 struct A2AMatrixLoadTimings;
 
 template <typename T>
@@ -168,15 +172,17 @@ public:
 public:
     // constructor
     A2ADistributedMatrix(GridBase *grid, const std::vector<std::string> &names,
-                         const std::vector<int> &owner = {});
+                         const std::vector<int> &owner = {},
+                         const std::vector<unsigned int> &rowTime = {});
     // destructor
     ~A2ADistributedMatrix(void) = default;
     // access
-    unsigned int                    getNName(void) const;
-    const std::vector<std::string> &getNames(void) const;
-    unsigned int                    getNt(void) const;
-    unsigned int                    getNi(void) const;
-    unsigned int                    getNj(void) const;
+    unsigned int                     getNName(void) const;
+    const std::vector<std::string>  &getNames(void) const;
+    const std::vector<unsigned int> &getRowTimes(void) const;
+    unsigned int                     getNt(void) const;
+    unsigned int                     getNi(void) const;
+    unsigned int                     getNj(void) const;
     int                 owner(const unsigned int n, const unsigned int t) const;
     bool                isLocal(const unsigned int n, const unsigned int t) const;
     A2AMatrix<T> &      operator()(const unsigned int n, const unsigned int t);
@@ -204,6 +210,7 @@ private:
     std::vector<std::string>  names_;
     unsigned int              nName_, nt_, ni_{0}, nj_{0};
     std::vector<int>          owner_;
+    std::vector<unsigned int> rowTime_;
     std::vector<A2AMatrix<T>> slice_;
 };
 
@@ -1076,7 +1083,7 @@ void A2AMatrixIo<T>::loadSlice(MatType &m, double *tRead, GridBase *grid, std::s
         grid->Broadcast(grid->BossRank(), buf.data(), sizeof(T)*buf.size());
     }
     if (tRead) *tRead += usecond();
-    m = buf;
+    m = buf.template cast<typename MatType::Scalar>();
 }
 
 /******************************************************************************
@@ -1141,10 +1148,18 @@ void A2AMatrixCutColumns(T *out, const A2AMatrix<T> &m, const std::vector<unsign
 template <typename T>
 A2ADistributedMatrix<T>::A2ADistributedMatrix(GridBase *grid,
                                               const std::vector<std::string> &names,
-                                              const std::vector<int> &owner)
+                                              const std::vector<int> &owner,
+                                              const std::vector<unsigned int> &rowTime)
 : grid_(grid), names_(names), nName_(names.size())
-, nt_(grid->GlobalDimensions()[grid->Nd() - 1]), owner_(owner), slice_(nName_*nt_)
+, nt_(grid->GlobalDimensions()[grid->Nd() - 1]), owner_(owner), rowTime_(rowTime)
+, slice_(nName_*nt_)
 {
+    if (rowTime_.empty())
+    {
+        rowTime_.assign(nName_, 0);
+    }
+    GRID_ASSERT(rowTime_.size() == nName_);
+    for (auto dt: rowTime_) GRID_ASSERT(dt < nt_);
     if (owner_.empty())
     {
         const int  nd  = grid_->Nd();
@@ -1188,6 +1203,12 @@ template <typename T>
 const std::vector<std::string> & A2ADistributedMatrix<T>::getNames(void) const
 {
     return names_;
+}
+
+template <typename T>
+const std::vector<unsigned int> & A2ADistributedMatrix<T>::getRowTimes(void) const
+{
+    return rowTime_;
 }
 
 template <typename T>

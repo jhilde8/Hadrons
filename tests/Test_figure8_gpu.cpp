@@ -190,6 +190,7 @@ int main(int argc, char *argv[])
     }
 
     MContraction::A2AFigureEightPar f8;
+    f8.type         = 0;
     f8.v            = "V_l";
     f8.w1           = "W_l";
     f8.w2           = "W_s";
