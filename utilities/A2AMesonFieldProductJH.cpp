@@ -26,7 +26,8 @@ namespace A2AMesonFieldProductJH
                                         unsigned int, deltaL,
                                         unsigned int, deltaR,
                                         std::string,  output,
-                                        std::string,  dataset);
+                                        std::string,  dataset,
+                                        bool,         timeSliceIO);
     };
 }
 
@@ -117,12 +118,14 @@ ProductPlan makePlan(const A2AMesonFieldProductJH::ProductPar &p, const std::map
     plan.metadata.deltaL         = p.deltaL;
     plan.metadata.deltaR         = p.deltaR;
     plan.metadata.nt             = nt;
-    for (unsigned int t = 0; t < nt; ++t)
+    for (unsigned int t = 0; t < (plan.par.timeSliceIO ? nt : 1); ++t)
     {
-        if (fileExists(sliceFilename(plan.par.output, t)))
+        const std::string fn = plan.par.timeSliceIO ? sliceFilename(plan.par.output, t)
+                                                    : plan.par.output;
+
+        if (fileExists(fn))
         {
-            HADRONS_ERROR(Io, what + ": '" + sliceFilename(plan.par.output, t)
-                          + "' already exists");
+            HADRONS_ERROR(Io, what + ": '" + fn + "' already exists");
         }
     }
 
@@ -131,8 +134,10 @@ ProductPlan makePlan(const A2AMesonFieldProductJH::ProductPar &p, const std::map
 
 void runProduct(const ProductPlan &plan, const unsigned int nt)
 {
-    Matrix result, buf;
-    double tMul = 0., tWrite = 0.;
+    const unsigned int           ni = plan.left->row.size, nj = plan.right->col.size;
+    std::unique_ptr<SliceWriter> whole;
+    Matrix                       result, buf;
+    double                       tMul = 0., tWrite = 0.;
 
     std::cout << "======== " << plan.par.left << "[t+" << plan.par.deltaL << "] * "
               << plan.par.right << "[t+" << plan.par.deltaR << "] -> "
@@ -140,6 +145,11 @@ void runProduct(const ProductPlan &plan, const unsigned int nt)
               << plan.right->col.size << ", summed " << plan.connection.active
               << ")" << std::endl;
     makeFileDir(plan.par.output);
+    if (!plan.par.timeSliceIO)
+    {
+        whole.reset(new SliceWriter(plan.par.output, plan.par.dataset, nt, ni, nj,
+                                    plan.metadata));
+    }
     for (unsigned int t = 0; t < nt; ++t)
     {
         const unsigned int tL = (t + plan.par.deltaL) % nt;
@@ -154,8 +164,25 @@ void runProduct(const ProductPlan &plan, const unsigned int nt)
             HADRONS_ERROR(Range, "non-finite product at t = " + std::to_string(t));
         }
         start = std::chrono::steady_clock::now();
-        writeSlice(sliceFilename(plan.par.output, t), plan.par.dataset, result,
-                   plan.metadata);
+        if (plan.par.timeSliceIO)
+        {
+            SliceWriter writer(sliceFilename(plan.par.output, t), plan.par.dataset, 1,
+                               ni, nj, plan.metadata);
+
+            writer.write(result, 0);
+            writer.close();
+        }
+        else
+        {
+            whole->write(result, t);
+        }
+        tWrite += seconds(start);
+    }
+    if (whole)
+    {
+        auto start = std::chrono::steady_clock::now();
+
+        whole->close();
         tWrite += seconds(start);
     }
     std::cout << "  gather+GEMM " << tMul << " s, write " << tWrite << " s" << std::endl;

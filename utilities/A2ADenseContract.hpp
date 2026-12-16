@@ -639,47 +639,75 @@ inline Field loadField(const MatrixPar &par, const unsigned int nt)
     return f;
 }
 
-// Writes one ComplexD slice as a (1, rows, cols) file through a temporary
-// renamed into place, so a slice file that exists is complete. Never
-// overwrites.
-inline void writeSlice(const std::string &filename, const std::string &dataset,
-                       const Matrix &m, const ProductMetadata &md)
+// One output matrix written slice by slice: ComplexD slices into a
+// (nts, rows, cols) dataset, nts = 1 for a timeSliceIO slice file and nt for
+// a file holding every timeslice. The file is built under a temporary name
+// and renamed into place by close, so an output file that exists is
+// complete. Never overwrites.
+class SliceWriter
 {
-    const hsize_t     chunkSize   = 256;
-    const hsize_t     ni = m.rows(), nj = m.cols();
-    const hsize_t     dim[3]      = {1, ni, nj};
-    const hsize_t     chunk[3]    = {1, std::min(chunkSize, ni), std::min(chunkSize, nj)};
-    const hsize_t     memCount[2] = {ni, nj};
-    const std::string tmp = filename + ".partial." + std::to_string(getpid());
-
-    if (fileExists(filename))
+public:
+    SliceWriter(const std::string &filename, const std::string &dataset,
+                const unsigned int nts, const unsigned int ni, const unsigned int nj,
+                const ProductMetadata &md)
+    : filename_(filename), tmp_(filename + ".partial." + std::to_string(getpid()))
+    , ni_(ni), nj_(nj)
     {
-        HADRONS_ERROR(Io, "output '" + filename + "' already exists");
-    }
-    {
-        Hdf5Writer writer(tmp);
+        const hsize_t chunkSize = 256;
+        const hsize_t dim[3]    = {nts, ni_, nj_};
+        const hsize_t chunk[3]  = {1, std::min(chunkSize, ni_), std::min(chunkSize, nj_)};
 
-        push(writer, dataset);
-        write(writer, productMetadataName, md);
+        if (fileExists(filename_))
+        {
+            HADRONS_ERROR(Io, "output '" + filename_ + "' already exists");
+        }
+        writer_.reset(new Hdf5Writer(tmp_));
+        push(*writer_, dataset);
+        Grid::write(*writer_, productMetadataName, md);
 
         H5NS::DSetCreatPropList plist;
-        H5NS::DataSpace         space(3, dim), mem(2, memCount);
+        H5NS::DataSpace         space(3, dim);
 
         plist.setChunk(3, chunk);
         plist.setFletcher32();
-
-        auto data = writer.getGroup().createDataSet(HADRONS_A2AM_NAME,
-                                                    Hdf5Type<ComplexD>::type(),
-                                                    space, plist);
-
-        data.write(m.data(), Hdf5Type<ComplexD>::type(), mem, space);
+        data_ = writer_->getGroup().createDataSet(HADRONS_A2AM_NAME,
+                                                  Hdf5Type<ComplexD>::type(),
+                                                  space, plist);
     }
-    if (std::rename(tmp.c_str(), filename.c_str()) != 0)
+
+    void write(const Matrix &m, const unsigned int slot)
     {
-        HADRONS_ERROR(Io, "cannot rename '" + tmp + "' to '" + filename + "': "
-                      + std::strerror(errno));
+        const hsize_t   count[3]    = {1, ni_, nj_};
+        const hsize_t   offset[3]   = {slot, 0, 0};
+        const hsize_t   memCount[2] = {ni_, nj_};
+        H5NS::DataSpace space = data_.getSpace(), mem(2, memCount);
+
+        if (((hsize_t)m.rows() != ni_) or ((hsize_t)m.cols() != nj_))
+        {
+            HADRONS_ERROR(Size, filename_ + ": slice is " + std::to_string(m.rows()) + "x"
+                          + std::to_string(m.cols()) + ", expected " + std::to_string(ni_)
+                          + "x" + std::to_string(nj_));
+        }
+        space.selectHyperslab(H5S_SELECT_SET, count, offset);
+        data_.write(m.data(), Hdf5Type<ComplexD>::type(), mem, space);
     }
-}
+
+    void close(void)
+    {
+        data_.close();
+        writer_.reset();
+        if (std::rename(tmp_.c_str(), filename_.c_str()) != 0)
+        {
+            HADRONS_ERROR(Io, "cannot rename '" + tmp_ + "' to '" + filename_ + "': "
+                          + std::strerror(errno));
+        }
+    }
+private:
+    std::string                 filename_, tmp_;
+    hsize_t                     ni_, nj_;
+    std::unique_ptr<Hdf5Writer> writer_;
+    H5NS::DataSet               data_;
+};
 
 }
 

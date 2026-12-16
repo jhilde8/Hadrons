@@ -73,8 +73,10 @@ BEGIN_HADRONS_NAMESPACE
  *  operator times), each cut fetched by one rank of the group and
  *  broadcast within it. fetch is collective over the grid, so the groups
  *  step together in rounds: round r fetches each group's r-th t_K, a group
- *  with fewer asking for nothing. Every group has about as many t_K as the
- *  others when all are translated, so none sits idle in a round.
+ *  with fewer asking for nothing. Each group orders its t_K by position
+ *  relative to its first local time, so with every t_K translated round r
+ *  gives every group the same number of operator times and none waits on
+ *  another.
  *
  *  gammas1/gammas2 pair by position as in A2AFourQuarkContractionMT;
  *  GammaMU and GammaMUGamma5 sum their four components.
@@ -375,6 +377,11 @@ void TA2AFigureEight<FImpl>::execute(void)
             }
         }
     }
+    // Ordered by position relative to the group, so that with every t_K
+    // translated round r has the same operator times in every group.
+    auto rel = [tl0, ntG](const int tK) { return ((tl0 - tK)%ntG + ntG)%ntG; };
+    std::stable_sort(groupTK.begin(), groupTK.end(),
+                     [&rel](const int a, const int b) { return rel(a) < rel(b); });
 
     LOG(Message) << "K->pipi figure-8 contractions" << std::endl;
     LOG(Message) << "V: '" << par().v << "' W1: '" << par().w1 << "' W2: '"
