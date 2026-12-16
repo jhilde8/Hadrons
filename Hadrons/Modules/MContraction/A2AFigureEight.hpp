@@ -310,7 +310,8 @@ void TA2AFigureEight<FImpl>::setup(void)
 
     // Loop-1 fields grouped by row time, in order of first appearance; the
     // fields of a group are consecutive slab momenta.
-    const auto &rowTime = envGet(A2ADistributedMatrix<ComplexD>, par().mes1).getRowTimes();
+    const auto &set1    = envGet(A2ADistributedMatrix<ComplexD>, par().mes1);
+    const auto &rowTime = set1.getRowTimes();
     order1_.clear();
     groups1_.clear();
     for (unsigned int p = 0; p < field1_.size(); ++p)
