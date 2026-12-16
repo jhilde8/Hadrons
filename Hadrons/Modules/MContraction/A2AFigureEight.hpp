@@ -217,7 +217,8 @@ template <typename FImpl>
 std::vector<unsigned int> TA2AFigureEight<FImpl>::fieldIndex(const std::string &mes,
                                                              const std::vector<std::string> &ionames)
 {
-    const auto                &names = envGet(A2ADistributedMatrix<ComplexD>, mes).getNames();
+    const auto                &set   = envGet(A2ADistributedMatrix<ComplexD>, mes);
+    const auto                &names = set.getNames();
     std::vector<unsigned int> index;
 
     for (auto &ioname: ionames)
