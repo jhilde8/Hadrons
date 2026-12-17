@@ -71,6 +71,81 @@ template <typename T>
 using A2AMatrixTr = Eigen::Matrix<T, -1, -1, Eigen::ColMajor>;
 
 /******************************************************************************
+ *             Momenta of meson fields named <gamma>_px_py_pz                 *
+ ******************************************************************************/
+// The gamma and momentum of a meson-field ioname, as A2AMesonField names
+// its outputs (e.g. Gamma5_0_0_-1).
+struct A2AMomentumName
+{
+    std::string        gamma;
+    std::array<int, 3> p;
+};
+
+inline A2AMomentumName parseMomentumName(const std::string &ioname)
+{
+    std::vector<std::string> tok;
+    std::stringstream        ss(ioname);
+    std::string              s;
+    A2AMomentumName          m;
+
+    while (std::getline(ss, s, '_')) tok.push_back(s);
+    if (tok.size() < 4)
+    {
+        HADRONS_ERROR(Argument, "ioname '" + ioname + "' is not <gamma>_px_py_pz");
+    }
+    for (unsigned int mu = 0; mu < 3; ++mu)
+    {
+        m.p[mu] = std::stoi(tok[tok.size() - 3 + mu]);
+    }
+    m.gamma = ioname.substr(0, ioname.size() - tok[tok.size() - 3].size()
+                               - tok[tok.size() - 2].size()
+                               - tok[tok.size() - 1].size() - 3);
+
+    return m;
+}
+
+// For each name, the index of the name with the same gamma and -p; an
+// error if one is missing.
+inline std::vector<unsigned int> momentumPartners(const std::vector<std::string> &names)
+{
+    std::vector<A2AMomentumName> mom;
+    std::vector<unsigned int>    partner(names.size(), names.size());
+
+    for (auto &n: names) mom.push_back(parseMomentumName(n));
+    for (unsigned int n = 0; n < names.size(); ++n)
+    for (unsigned int m = 0; m < names.size(); ++m)
+    {
+        if ((mom[m].gamma == mom[n].gamma) and (mom[m].p[0] == -mom[n].p[0])
+            and (mom[m].p[1] == -mom[n].p[1]) and (mom[m].p[2] == -mom[n].p[2]))
+        {
+            partner[n] = m;
+        }
+    }
+    for (unsigned int n = 0; n < names.size(); ++n)
+    {
+        if (partner[n] == names.size())
+        {
+            HADRONS_ERROR(Definition, "no -p partner of '" + names[n] + "'");
+        }
+    }
+
+    return partner;
+}
+
+// The two-pion state pi_p(t1) pi_-p(t1 + delta) (order 0, dR) or
+// pi_p(t1 + delta) pi_-p(t1) (order 1, dL), labelled by the earlier pion
+// time t1: p001_dR6, pm100_dL8.
+inline std::string pionPairName(const std::array<int, 3> &p, const unsigned int order,
+                                const unsigned int delta)
+{
+    std::string tag = "p";
+
+    for (int c: p) tag += ((c < 0) ? "m" : "") + std::to_string(std::abs(c));
+
+    return tag + "_d" + ((order == 0) ? "R" : "L") + std::to_string(delta);
+}
+
+/******************************************************************************
  *                      Abstract class for A2A kernels                        *
  ******************************************************************************/
 template <typename T, typename Field>

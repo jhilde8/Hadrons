@@ -12,12 +12,13 @@
  *   RandomFermions V_l, W_l, V_s, W_s
  *   -> A2AMesonField mf_pi (pion momenta), mf_K (kaon at rest), timeSliceIO
  *   -> MIO::LoadDistributedA2AMesonField pi, K
- *   -> A2AFigureEight fig8_t0, type 0 (stands in for type 1 until it exists)
+ *   -> A2AFigureEight fig8_t0, type 0 (with --type0 1)
+ *   -> A2AFigureEight fig8_t1, type 1, the pi K products formed inside
  *   -> A2APixPi pixpi, the pi_p pi_-p products at each Delta
  *   -> A2AFigureEight fig8_t2, type 2 on every product of pixpi
  *
- * The naive scheduler runs the modules in this order, so the two fig8
- * instances run on either side of the products, as in production.
+ * The naive scheduler runs the modules in this order, so the type 1 and
+ * type 2 instances run on either side of the products, as in production.
  *
  * Reference jobs, compared with separate runs and a python diff of the
  * output files:
@@ -25,7 +26,7 @@
  *              python3 PyXmlGen/tests/diff_figure8.py \
  *                  <figure8>/fq_out/fig8_Gamma5_0_0_0_t7.0.h5 \
  *                  fq_out/fig8_t0_Gamma5_0_0_0_t7.0.h5
- *   fig8_t2  the MT job on the same vectors (to come).
+ *   fig8_t1, fig8_t2  the MT job on the same vectors (to come).
  * Both share this job's vectors only if runId and the RandomFermions names
  * match: each module's 4D RNG is seeded from "<runId>-<module name>-<traj>"
  * (ModuleBase::rng4d), and Grid's parallel RNG does not depend on the
@@ -42,11 +43,13 @@
  *   --gammas        [GammaMU GammaMUGamma5 Identity Gamma5]
  *   --maxRows, --maxBatches, --loopKernel   fig8 blocking [8 2 0]
  *   --rightBlock N  A2AMesonField right block [16]
- *   --type0 0       skip fig8_t0
+ *   --type0 1       also run fig8_t0
  *   --pixpiOut      also write the products to pixpi_out.0/
  *
- * Output: fq_out/fig8_t0_<pion ioname>_t<tsep>.0.h5 and
- * fq_out/fig8_t2_<product>_t<tsep>.0.h5.
+ * Output: fq_out/fig8_t0_<pion ioname>_t<tsep>.0.h5 (--type0 1) and
+ * fq_out/fig8_t1_<pair>_t<tsep>.0.h5, fq_out/fig8_t2_<pair>_t<tsep>.0.h5,
+ * <pair> the two-pion state's name (pionPairName, e.g. p001_dR6); for
+ * type 1 its momentum is the loop-1 pion's.
  *
  * Usage:
  *   mpirun -n 8 ./Test_k2pipi_type12_gpu --grid 8.8.8.16 --mpi 1.1.2.4 \
@@ -117,7 +120,7 @@ int main(int argc, char *argv[])
     int loopKernel      = optInt(argv, argv + argc, "--loopKernel", 0);
     int nmom            = optInt(argv, argv + argc, "--nmom",       7);
     int rightBlock      = optInt(argv, argv + argc, "--rightBlock", 16);
-    int type0           = optInt(argv, argv + argc, "--type0",      1);
+    int type0           = optInt(argv, argv + argc, "--type0",      0);
     bool pixpiOut       = GridCmdOptionExists(argv, argv + argc, "--pixpiOut");
     std::string gammas  = optStr(argv, argv + argc, "--gammas",
                                  "GammaMU GammaMUGamma5 Identity Gamma5");
@@ -217,13 +220,18 @@ int main(int argc, char *argv[])
     f8.loopKernel   = (loopKernel != 0);
     f8.output       = "fq_out";
 
+    f8.mes1     = "pi";
+    f8.ionames1 = ionames(nmom);
     if (type0)
     {
-        f8.type     = 0;
-        f8.mes1     = "pi";
-        f8.ionames1 = ionames(nmom);
+        f8.type   = 0;
+        f8.deltas = "";
         application.createModule<MContraction::A2AFigureEight>("fig8_t0", f8);
     }
+
+    f8.type   = 1;
+    f8.deltas = deltas;
+    application.createModule<MContraction::A2AFigureEight>("fig8_t1", f8);
 
     MContraction::A2APixPiPar pixpiPar;
     pixpiPar.mes    = "pi";
@@ -233,6 +241,7 @@ int main(int argc, char *argv[])
 
     // every product of pixpi
     f8.type     = 2;
+    f8.deltas   = "";
     f8.mes1     = "pixpi";
     f8.ionames1 = "";
     application.createModule<MContraction::A2AFigureEight>("fig8_t2", f8);

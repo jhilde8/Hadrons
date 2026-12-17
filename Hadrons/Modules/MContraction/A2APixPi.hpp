@@ -87,12 +87,6 @@ class TA2APixPi: public Module<A2APixPiPar>
 {
 public:
     FERM_TYPE_ALIASES(FImpl, );
-    // An ioname <gamma>_px_py_pz split into its gamma and momentum.
-    struct Momentum
-    {
-        std::string        gamma;
-        std::array<int, 3> p;
-    };
 public:
     // constructor
     TA2APixPi(const std::string name);
@@ -106,8 +100,6 @@ public:
     // execution
     virtual void execute(void);
 private:
-    static Momentum    parseMomentum(const std::string &ioname);
-    static std::string momentumTag(const std::array<int, 3> &p);
     // product of left field n at Delta index d, order o (0: dR, 1: dL)
     unsigned int product(const unsigned int n, const unsigned int d,
                          const unsigned int o) const;
@@ -145,40 +137,6 @@ std::vector<std::string> TA2APixPi<FImpl>::getOutput(void)
 
 // names ///////////////////////////////////////////////////////////////////////
 template <typename FImpl>
-typename TA2APixPi<FImpl>::Momentum TA2APixPi<FImpl>::parseMomentum(const std::string &ioname)
-{
-    std::vector<std::string> tok;
-    std::stringstream        ss(ioname);
-    std::string              s;
-    Momentum                 m;
-
-    while (std::getline(ss, s, '_')) tok.push_back(s);
-    if (tok.size() < 4)
-    {
-        HADRONS_ERROR(Argument, "ioname '" + ioname + "' is not <gamma>_px_py_pz");
-    }
-    for (unsigned int mu = 0; mu < 3; ++mu)
-    {
-        m.p[mu] = std::stoi(tok[tok.size() - 3 + mu]);
-    }
-    m.gamma = ioname.substr(0, ioname.size() - tok[tok.size() - 3].size()
-                               - tok[tok.size() - 2].size()
-                               - tok[tok.size() - 1].size() - 3);
-
-    return m;
-}
-
-template <typename FImpl>
-std::string TA2APixPi<FImpl>::momentumTag(const std::array<int, 3> &p)
-{
-    std::string tag = "p";
-
-    for (int c: p) tag += ((c < 0) ? "m" : "") + std::to_string(std::abs(c));
-
-    return tag;
-}
-
-template <typename FImpl>
 unsigned int TA2APixPi<FImpl>::product(const unsigned int n, const unsigned int d,
                                        const unsigned int o) const
 {
@@ -189,10 +147,9 @@ unsigned int TA2APixPi<FImpl>::product(const unsigned int n, const unsigned int 
 template <typename FImpl>
 void TA2APixPi<FImpl>::setup(void)
 {
-    auto                  &pi    = envGet(A2ADistributedMatrix<ComplexD>, par().mes);
-    const auto            &names = pi.getNames();
-    const unsigned int    nt     = pi.getNt();
-    std::vector<Momentum> mom;
+    auto               &pi    = envGet(A2ADistributedMatrix<ComplexD>, par().mes);
+    const auto         &names = pi.getNames();
+    const unsigned int nt     = pi.getNt();
 
     deltas_ = strToVec<unsigned int>(par().deltas);
     if (deltas_.empty())
@@ -208,25 +165,7 @@ void TA2APixPi<FImpl>::setup(void)
     }
 
     // pi_-p of every pi_p, with the same gamma
-    for (auto &n: names) mom.push_back(parseMomentum(n));
-    partner_.assign(names.size(), names.size());
-    for (unsigned int n = 0; n < names.size(); ++n)
-    for (unsigned int m = 0; m < names.size(); ++m)
-    {
-        if ((mom[m].gamma == mom[n].gamma) and (mom[m].p[0] == -mom[n].p[0])
-            and (mom[m].p[1] == -mom[n].p[1]) and (mom[m].p[2] == -mom[n].p[2]))
-        {
-            partner_[n] = m;
-        }
-    }
-    for (unsigned int n = 0; n < names.size(); ++n)
-    {
-        if (partner_[n] == names.size())
-        {
-            HADRONS_ERROR(Definition, "'" + par().mes + "' has no -p partner of '"
-                          + names[n] + "'");
-        }
-    }
+    partner_ = momentumPartners(names);
 
     // products, each owned by the owner of its right factor pi_-p, rows at
     // the left factor's time
@@ -240,8 +179,7 @@ void TA2APixPi<FImpl>::setup(void)
     {
         const unsigned int i = product(n, d, o);
 
-        prodNames[i] = momentumTag(mom[n].p) + "_d" + ((o == 0) ? "R" : "L")
-                       + std::to_string(deltas_[d]);
+        prodNames[i] = pionPairName(parseMomentumName(names[n]).p, o, deltas_[d]);
         rowTime[i]   = (o == 0) ? 0 : deltas_[d];
         for (unsigned int t = 0; t < nt; ++t)
         {
