@@ -36,7 +36,8 @@ EXTRA_PROGRAMS = \
   Test_mf_cast_compare      \
   Test_figure8_compare      \
   Test_figure8_gpu          \
-  Test_pion_product_gpu
+  Test_pion_product_gpu     \
+  Test_k2pipi_type12_gpu
 
 CLEANFILES = $(EXTRA_PROGRAMS)
 
@@ -146,3 +147,6 @@ Test_figure8_gpu_LDADD=-lHadrons -lGrid
 
 Test_pion_product_gpu_SOURCES=Test_pion_product_gpu.cpp
 Test_pion_product_gpu_LDADD=-lHadrons -lGrid
+
+Test_k2pipi_type12_gpu_SOURCES=Test_k2pipi_type12_gpu.cpp
+Test_k2pipi_type12_gpu_LDADD=-lHadrons -lGrid

@@ -76,7 +76,8 @@ BEGIN_HADRONS_NAMESPACE
  *  inferred from the three sizes. mes1 and mes2 are A2ADistributedMatrix
  *  sets in memory (MIO::LoadDistributedA2AMesonField), rows = the W1 modes
  *  (left), columns = the expanded V of the loop's flavour (right).
- *  ionames1 names one field of mes1 per momentum p; ionames2 names either
+ *  ionames1 names one field of mes1 per momentum p, empty for every field
+ *  of mes1 (e.g. all products of an A2APixPi set); ionames2 names either
  *  as many fields of mes2 (p paired with p, type 0 with one row time) or
  *  one (broadcast to every p; the only choice for type 2).
  *
@@ -299,8 +300,14 @@ void TA2AFigureEight<FImpl>::setup(void)
         }
     }
 
+    // an empty ionames1 takes every field of mes1
+    const auto &set1 = envGet(A2ADistributedMatrix<ComplexD>, par().mes1);
     ionames1_ = strToVec<std::string>(par().ionames1);
     ionames2_ = strToVec<std::string>(par().ionames2);
+    if (ionames1_.empty())
+    {
+        ionames1_ = set1.getNames();
+    }
     if (ionames1_.empty() || (ionames2_.size() != 1 && ionames2_.size() != ionames1_.size()))
     {
         HADRONS_ERROR(Size, "ionames2 must hold one ioname or as many as ionames1");
@@ -310,7 +317,6 @@ void TA2AFigureEight<FImpl>::setup(void)
 
     // Loop-1 fields grouped by row time, in order of first appearance; the
     // fields of a group are consecutive slab momenta.
-    const auto &set1    = envGet(A2ADistributedMatrix<ComplexD>, par().mes1);
     const auto &rowTime = set1.getRowTimes();
     order1_.clear();
     groups1_.clear();
